@@ -115,13 +115,19 @@ class PlexWatchProvider:
                     )
 
         if unresolved_shows:
-            names = ", ".join(sorted(str(n) for n in unresolved_shows)[:5])
-            raise PlexWatchHistoryError(
+            # LOCAL PATCH (BJ, 2026-12-13): upstream raises PlexWatchHistoryError
+            # here, which skips the entire library. Patched to a warning so the
+            # library is processed and the unresolvable plays are ignored.
+            # RISK: a show whose plays are ALL unresolved will look unwatched.
+            # This warning lists every such show (upstream truncated to 5) -
+            # check the list against the library before ever disabling dry_run.
+            names = ", ".join(sorted(str(n) for n in unresolved_shows))
+            logger.warning(
                 f"Plex watch history for section {section} has episode plays that "
-                f"can't be matched to a show ({names}"
-                f"{', ...' if len(unresolved_shows) > 5 else ''}). Treating those "
-                f"shows as unwatched could delete watched content, so this library "
-                f"is skipped."
+                f"can't be matched to a show ({names}). [PATCHED] Those plays are "
+                f"being IGNORED and the library processed anyway. Any show named "
+                f"here that is still in the library has had its watch history "
+                f"disregarded."
             )
 
         logger.debug("Processed %d unique items from Plex history", len(last_activity))
