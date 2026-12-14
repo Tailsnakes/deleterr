@@ -108,7 +108,7 @@ Requires Python 3.12 or newer. From the folder you cloned/extracted Deleterr to,
 .\install.ps1
 ```
 
-The script creates a virtual environment in `.venv`, installs Deleterr into it, and copies `config/settings.yaml.example` to `config/settings.yaml` if you don't have one yet (it never overwrites an existing config). Then:
+The script creates a virtual environment in `.venv`, installs Deleterr into it, and copies `config/settings.yaml.example` to `config/settings.yaml` if you don't have one yet (it never overwrites an existing config). If [uv](https://docs.astral.sh/uv/) is on your PATH, the install uses `uv sync --frozen`, which installs the exact dependency versions pinned in `uv.lock` so reinstalls reproduce the tested environment; without uv it falls back to pip. Then:
 
 ```powershell
 # 1. Edit config\settings.yaml (Plex token, Sonarr/Radarr API keys)
@@ -118,7 +118,13 @@ The script creates a virtual environment in `.venv`, installs Deleterr into it, 
 .venv\Scripts\deleterr.exe --run-once
 ```
 
-No `--config` flag is needed when running from the install folder: without one, Deleterr searches `./config/settings.yaml`, `./settings.yaml`, the install folder's `config/settings.yaml`, then `/config/settings.yaml` (the Docker layout), and reports every location it tried if none exists. For a daily run, create a Windows Task Scheduler task that runs `.venv\Scripts\deleterr.exe --run-once` with "Start in" set to the install folder.
+No `--config` flag is needed when running from the install folder: without one, Deleterr searches `./config/settings.yaml`, `./settings.yaml`, the install folder's `config/settings.yaml`, then `/config/settings.yaml` (the Docker layout), and reports every location it tried if none exists. For a daily run, register the scheduled task:
+
+```powershell
+.\register-task.ps1
+```
+
+This creates a Windows Task Scheduler task named "Deleterr Daily Run" that runs `.venv\Scripts\deleterr.exe --run-once --config <install>\config\settings.yaml` every day at 03:30 as your user account, starting as soon as possible (and waking the PC) if the scheduled time was missed. Re-running the script replaces the task; pass `-At "04:00"` for a different time. (Manual equivalent: create the task yourself with the same action and "Start in" set to the install folder.)
 
 Manual equivalent of the script: `python -m venv .venv`, then `.venv\Scripts\python.exe -m pip install .` (dependencies are declared in `pyproject.toml`; a mirrored `requirements.txt` is included for tools that expect one).
 

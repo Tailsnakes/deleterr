@@ -64,7 +64,10 @@ class Tracearr:
             section_id,
         )
 
-    def get_activity(self, section, library_items=None):
+    def get_activity(self, section, library_items=None, history_since=None):
+        # history_since is accepted for protocol compatibility and ignored:
+        # Tracearr history is fetched in full (the direct-Plex provider is
+        # the one that can bound its fetch, via Plex's mindate parameter).
         raw_data = self._fetch_history(section)
         if not raw_data:
             return {}

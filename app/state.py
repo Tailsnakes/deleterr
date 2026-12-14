@@ -120,6 +120,41 @@ class StateManager:
                 pass
             raise
 
+    @property
+    def last_run_path(self):
+        """Path of the last-run status file, alongside the state file."""
+        directory = os.path.dirname(self._state_file)
+        if directory:
+            return os.path.join(directory, "last_run.json")
+        return "last_run.json"
+
+    def write_last_run(self, status: dict):
+        """Write the run status summary (last_run.json) next to the state file.
+
+        Best effort, like the scheduler's healthcheck status: failures are
+        logged, never raised - a status file must not break the run it
+        describes.
+        """
+        path = self.last_run_path
+        try:
+            fd, tmp_path = tempfile.mkstemp(
+                dir=os.path.dirname(path) or ".",
+                prefix=".deleterr_last_run_",
+                suffix=".tmp",
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(status, f, indent=2)
+                os.replace(tmp_path, path)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+        except OSError as e:
+            logger.error("Failed to write last run status '%s': %s", path, e)
+
     def get_tagged_dates(self, library_name: str) -> dict:
         """Get {rating_key: iso_timestamp} for a library.
 

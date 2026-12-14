@@ -411,6 +411,7 @@ class OnDemandCleaner:
         if not self.is_dry_run:
             try:
                 if media_type == "movie":
+                    # delete_movie_if_allowed records the deletion itself.
                     self.media_cleaner.delete_movie_if_allowed(library, instance, item)
                 else:
                     if not self.media_cleaner.delete_series(instance, item):
@@ -421,9 +422,16 @@ class OnDemandCleaner:
                         )
                         return None
                     self.media_cleaner._update_seerr_status(library, item, "tv")
+                    self.media_cleaner._record_deletion(
+                        library, "show", item, dry_run=False
+                    )
             except Exception as e:
                 logger.error(f"Failed to delete '{title}': {e}")
                 return None
+        else:
+            self.media_cleaner._record_deletion(
+                library, media_type, item, dry_run=True
+            )
 
         instance_name = library.get("radarr") or library.get("sonarr") or "Unknown"
         library_name = library.get("name", "Unknown")

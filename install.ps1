@@ -5,6 +5,10 @@
 # does not exist yet. Safe to re-run: an existing venv is reused and an
 # existing settings.yaml is never overwritten.
 #
+# When uv is on PATH, the install is lockfile-pinned (uv sync --frozen,
+# using uv.lock) so reinstalls reproduce the tested dependency versions;
+# without uv it falls back to a plain venv + pip install.
+#
 # Usage (from this folder, in PowerShell):
 #   .\install.ps1
 #   .\install.ps1 -Python "py"        # use the Python launcher instead
@@ -44,21 +48,31 @@ if ([int]$parts[0] -lt 3 -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -lt 12)) 
 }
 Write-Host "Using Python $version ($pythonExe)"
 
-# --- Virtual environment ---------------------------------------------------
-$venvPython = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
-if (Test-Path $venvPython) {
-    Write-Host "Virtual environment already exists (.venv) - reusing it."
-} else {
-    Write-Host "Creating virtual environment in .venv ..."
-    & $pythonExe @pythonArgs -m venv .venv
-    if ($LASTEXITCODE -ne 0) { Fail "Failed to create the virtual environment." }
-}
-
 # --- Install ---------------------------------------------------------------
-Write-Host "Installing Deleterr (pip install .) ..."
-& $venvPython -m pip install --upgrade pip | Out-Null
-& $venvPython -m pip install .
-if ($LASTEXITCODE -ne 0) { Fail "pip install failed - see the output above." }
+$uvCmd = Get-Command uv -ErrorAction SilentlyContinue
+$lockfile = Join-Path $PSScriptRoot "uv.lock"
+if ($uvCmd -and (Test-Path $lockfile)) {
+    # Preferred path: install the exact dependency versions pinned in
+    # uv.lock. uv creates .venv itself; --no-dev keeps test-only
+    # dependencies out of the install.
+    Write-Host "Installing Deleterr with uv (uv sync --frozen, pinned by uv.lock) ..."
+    & uv sync --frozen --no-dev
+    if ($LASTEXITCODE -ne 0) { Fail "uv sync failed - see the output above. (Fix the problem, or remove uv from PATH to fall back to pip.)" }
+} else {
+    $venvPython = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+    if (Test-Path $venvPython) {
+        Write-Host "Virtual environment already exists (.venv) - reusing it."
+    } else {
+        Write-Host "Creating virtual environment in .venv ..."
+        & $pythonExe @pythonArgs -m venv .venv
+        if ($LASTEXITCODE -ne 0) { Fail "Failed to create the virtual environment." }
+    }
+
+    Write-Host "Installing Deleterr (pip install .) ..."
+    & $venvPython -m pip install --upgrade pip | Out-Null
+    & $venvPython -m pip install .
+    if ($LASTEXITCODE -ne 0) { Fail "pip install failed - see the output above." }
+}
 
 $deleterrExe = Join-Path $PSScriptRoot ".venv\Scripts\deleterr.exe"
 if (-not (Test-Path $deleterrExe)) {
@@ -82,6 +96,8 @@ Write-Host "  2. Validate the setup (checks config + connectivity, deletes nothi
 Write-Host "       .venv\Scripts\deleterr.exe --validate"
 Write-Host "  3. Do a single dry-run (dry_run stays true in the config until you change it):"
 Write-Host "       .venv\Scripts\deleterr.exe --run-once"
+Write-Host "  4. Optional: register the daily scheduled task (03:30):"
+Write-Host "       .\register-task.ps1"
 Write-Host ""
 Write-Host "No --config flag is needed when running from this folder: Deleterr"
 Write-Host "finds config\settings.yaml automatically."

@@ -8,6 +8,7 @@ from plexapi.server import PlexServer
 from pyarr.exceptions import PyarrResourceNotFound, PyarrServerError
 
 from app import logger
+from app.manifest import DeletionManifest
 from app.modules.justwatch import JustWatch, JustWatchError
 from app.modules.seerr import Seerr
 from app.modules.watch_provider import create_watch_provider
@@ -17,6 +18,10 @@ from app.utils import parse_size_to_bytes, print_readable_freed_space
 
 DEFAULT_MAX_ACTIONS_PER_RUN = 10
 DEFAULT_SONARR_SERIES_TYPE = "standard"
+DEFAULT_MIN_WATCH_ACTIVITY_COVERAGE = 0.5
+# Extra days of history fetched beyond a library's last_watched_threshold,
+# so boundary plays and clock differences cannot change a decision.
+HISTORY_WINDOW_BUFFER_DAYS = 30
 
 
 def parse_leaving_soon_duration(duration_str):
@@ -386,6 +391,9 @@ class MediaCleaner:
     def __init__(self, config, media_server=None):
         self.config = config
         self.media_server = media_server
+        # Append-only record of deletions (the run's re-add list). Writing
+        # it never raises; see app.manifest.
+        self.deletion_manifest = DeletionManifest()
 
         self.watched_collections = set()
         # Collection membership for the library being processed (#321):
@@ -479,16 +487,54 @@ class MediaCleaner:
     def get_plex_library(self, library):
         return self.plex.library.section(library.get("name"))
 
+    def _get_library_items(self, plex_library):
+        """All items in a Plex library section, fetched at most once per run.
+
+        The activity fetch and the watch-coverage guard both need the item
+        list; caching it here keeps that to a single Plex API call.
+        """
+        cache = getattr(self, "_library_items_cache", None)
+        if cache is None:
+            cache = self._library_items_cache = {}
+        key = getattr(plex_library, "key", None)
+        if key is not None and key in cache:
+            return cache[key]
+        items = list(plex_library.all())
+        if key is not None:
+            cache[key] = items
+        return items
+
+    def _history_window_start(self, library):
+        """Earliest history timestamp that can still change a decision.
+
+        A play older than last_watched_threshold (plus a buffer) leaves
+        its item past the threshold either way, so providers that support
+        a bounded fetch may skip everything older. Returns None - fetch
+        the full history - when the library has no last_watched_threshold.
+        """
+        threshold = library.get("last_watched_threshold")
+        if threshold is None:
+            return None
+        try:
+            threshold = int(threshold)
+        except (TypeError, ValueError):
+            return None
+        return datetime.now() - timedelta(
+            days=threshold + HISTORY_WINDOW_BUFFER_DAYS
+        )
+
     def get_show_activity(self, library, plex_library):
         return self.watch_provider.get_activity(
             plex_library.key,
-            library_items=list(plex_library.all()),
+            library_items=self._get_library_items(plex_library),
+            history_since=self._history_window_start(library),
         )
 
     def get_movie_activity(self, library, movies_library):
         return self.watch_provider.get_activity(
             movies_library.key,
-            library_items=list(movies_library.all()),
+            library_items=self._get_library_items(movies_library),
+            history_since=self._history_window_start(library),
         )
 
     @staticmethod
@@ -505,35 +551,82 @@ class MediaCleaner:
             or bool(library.get("apply_last_watch_threshold_to_collections"))
         )
 
-    def guard_empty_watch_activity(self, library, activity, library_size):
-        """Refuse to act on a non-empty library with zero watch activity.
+    def guard_empty_watch_activity(self, library, activity, library_size, plex_library=None):
+        """Refuse to act when watch activity cannot support decisions.
 
-        An empty activity set makes find_watched_data return None for every
-        item, bypassing last_watched_threshold and the unwatched check - one
-        degraded Tautulli response (DB rebuild, section mismatch, empty auth
-        result) would mass-delete recently watched content. Fail safe instead.
+        Two failure modes, both fail safe (the library is skipped):
 
-        Genuinely never-watched libraries can opt out with
-        allow_empty_watch_history: true.
+        - Zero activity for a non-empty library. An empty activity set
+          makes find_watched_data return None for every item, bypassing
+          last_watched_threshold and the unwatched check - one degraded
+          Tautulli response (DB rebuild, section mismatch, empty auth
+          result) would mass-delete recently watched content. Genuinely
+          never-watched libraries can opt out with
+          allow_empty_watch_history: true.
+        - Partial coverage (only checked when plex_library is given):
+          activity exists but covers less than min_watch_activity_coverage
+          (default 0.5) of the library's items. Partial data is the
+          degraded middle ground - a provider returning only some plays
+          makes the uncovered items look never-watched. Set
+          min_watch_activity_coverage to 0 to disable this check, or lower
+          it for libraries that really are mostly unwatched.
         """
-        if activity or not library_size:
+        if not activity:
+            if not library_size:
+                return
+            if not self._library_uses_watch_rules(library):
+                return
+            if library.get("allow_empty_watch_history", False):
+                logger.warning(
+                    f"Library '{library.get('name')}' has no watch history but "
+                    f"allow_empty_watch_history is set - treating all "
+                    f"{library_size} items as unwatched."
+                )
+                return
+            raise WatchDataError(
+                f"No watch history returned for library '{library.get('name')}' "
+                f"({library_size} items). Treating every item as unwatched could "
+                f"mass-delete watched content, so this library is skipped. If the "
+                f"library really has never been watched, set "
+                f"allow_empty_watch_history: true for it."
+            )
+
+        if plex_library is None:
             return
         if not self._library_uses_watch_rules(library):
             return
-        if library.get("allow_empty_watch_history", False):
-            logger.warning(
-                f"Library '{library.get('name')}' has no watch history but "
-                f"allow_empty_watch_history is set - treating all "
-                f"{library_size} items as unwatched."
-            )
+        items = self._get_library_items(plex_library)
+        if not items:
             return
-        raise WatchDataError(
-            f"No watch history returned for library '{library.get('name')}' "
-            f"({library_size} items). Treating every item as unwatched could "
-            f"mass-delete watched content, so this library is skipped. If the "
-            f"library really has never been watched, set "
-            f"allow_empty_watch_history: true for it."
+        threshold = _get_config_value(
+            library,
+            "min_watch_activity_coverage",
+            DEFAULT_MIN_WATCH_ACTIVITY_COVERAGE,
         )
+        try:
+            threshold = float(threshold)
+        except (TypeError, ValueError):
+            threshold = DEFAULT_MIN_WATCH_ACTIVITY_COVERAGE
+        if threshold <= 0:
+            return
+        threshold = min(threshold, 1.0)
+        # Coverage uses the same matching as the deletion rules themselves
+        # (WatchActivityIndex/find_watched_data): an item counts as covered
+        # exactly when a watch entry would be found for it, whatever key the
+        # provider used (GUID, rating key, provider ref, title+year).
+        index = WatchActivityIndex(activity)
+        covered = sum(1 for item in items if index.find(item) is not None)
+        coverage = covered / len(items)
+        if coverage < threshold:
+            raise WatchDataError(
+                f"Watch history for library '{library.get('name')}' covers "
+                f"only {covered} of {len(items)} items ({coverage:.0%}), "
+                f"below the configured minimum of {threshold:.0%} "
+                f"(min_watch_activity_coverage). Acting on partial watch "
+                f"data could mass-delete watched content, so this library "
+                f"is skipped. If the library really is mostly unwatched, "
+                f"lower min_watch_activity_coverage for it."
+            )
 
     def filter_shows(self, library, unfiltered_all_show_data):
         return [
@@ -578,7 +671,7 @@ class MediaCleaner:
             trakt_items = self.get_trakt_items("movie", library)
             mdblist_items = self.get_mdblist_items("movie", library)
             activity = self.get_movie_activity(library, plex_library)
-            self.guard_empty_watch_activity(library, activity, plex_library.totalSize)
+            self.guard_empty_watch_activity(library, activity, plex_library.totalSize, plex_library=plex_library)
             media_data = media_instance.get_movies()
             instance_kwargs = {"radarr_instance": media_instance}
         else:
@@ -588,7 +681,7 @@ class MediaCleaner:
             trakt_items = self.get_trakt_items("show", library)
             mdblist_items = self.get_mdblist_items("show", library)
             activity = self.get_show_activity(library, plex_library)
-            self.guard_empty_watch_activity(library, activity, plex_library.totalSize)
+            self.guard_empty_watch_activity(library, activity, plex_library.totalSize, plex_library=plex_library)
             instance_kwargs = {"sonarr_instance": media_instance}
 
         return list(
@@ -650,7 +743,7 @@ class MediaCleaner:
 
         show_activity = self.get_show_activity(library, plex_library)
         logger.info(f"Got {len(show_activity)} items in tautulli activity")
-        self.guard_empty_watch_activity(library, show_activity, plex_library.totalSize)
+        self.guard_empty_watch_activity(library, show_activity, plex_library.totalSize, plex_library=plex_library)
 
         return self.process_shows(
             library,
@@ -752,7 +845,9 @@ class MediaCleaner:
             extra_info=f"{total_episodes} episodes",
         )
 
-        if not is_dry_run:
+        if is_dry_run:
+            self._record_deletion(library, "show", sonarr_show, dry_run=True)
+        else:
             self.delete_show_if_allowed(
                 library,
                 sonarr_instance,
@@ -761,6 +856,45 @@ class MediaCleaner:
 
         return disk_size
 
+    def _record_deletion(
+            self,
+            library,
+            media_type,
+            media_item,
+            dry_run,
+            plex_rating_key=None,
+            plex_guid=None,
+    ):
+        """Append a deletion to the manifest (see app.manifest).
+
+        Called for confirmed deletions and for dry-run simulations
+        (marked dry_run) alike, so the manifest is a complete record of
+        what a run removed or would remove. Manifest failures are logged
+        by DeletionManifest.record and never raise.
+        """
+        if media_type == "movie":
+            size_bytes = media_item.get("sizeOnDisk", 0)
+        else:
+            size_bytes = media_item.get("statistics", {}).get("sizeOnDisk", 0)
+        manifest = getattr(self, "deletion_manifest", None)
+        if manifest is None:
+            manifest = self.deletion_manifest = DeletionManifest()
+        manifest.record(
+            library_name=library.get("name"),
+            media_type=media_type,
+            title=media_item.get("title", "Unknown"),
+            year=media_item.get("year"),
+            arr_id=media_item.get("id"),
+            instance_name=library.get("radarr") or library.get("sonarr"),
+            plex_rating_key=plex_rating_key,
+            plex_guid=plex_guid,
+            size_bytes=size_bytes,
+            dry_run=dry_run,
+            tmdb_id=media_item.get("tmdbId"),
+            tvdb_id=media_item.get("tvdbId"),
+            imdb_id=media_item.get("imdbId"),
+        )
+
     def delete_show_if_allowed(
             self,
             library,
@@ -768,10 +902,13 @@ class MediaCleaner:
             sonarr_show,
     ):
         if not self.delete_series(sonarr_instance, sonarr_show):
-            return
+            return False
+
+        self._record_deletion(library, "show", sonarr_show, dry_run=False)
 
         # Update Seerr status after successful deletion
         self._update_seerr_status(library, sonarr_show, "tv")
+        return True
 
     def process_library_movies(self, library, radarr_instance):
         """
@@ -813,7 +950,7 @@ class MediaCleaner:
             logger.info(f"Got {len(mdblist_movies)} mdblist items to exclude")
 
         movie_activity = self.get_movie_activity(library, movies_library)
-        self.guard_empty_watch_activity(library, movie_activity, movies_library.totalSize)
+        self.guard_empty_watch_activity(library, movie_activity, movies_library.totalSize, plex_library=movies_library)
 
         return self.process_movies(
             library,
@@ -913,7 +1050,9 @@ class MediaCleaner:
             max_actions=max_actions_per_run,
         )
 
-        if not is_dry_run:
+        if is_dry_run:
+            self._record_deletion(library, "movie", radarr_movie, dry_run=True)
+        else:
             self.delete_movie_if_allowed(
                 library,
                 radarr_instance,
@@ -986,6 +1125,8 @@ class MediaCleaner:
             delete_files=True,
             add_exclusion=library.get("add_list_exclusion_on_delete", False),
         )
+
+        self._record_deletion(library, "movie", radarr_movie, dry_run=False)
 
         # Update Seerr status after successful deletion
         self._update_seerr_status(library, radarr_movie, "movie")

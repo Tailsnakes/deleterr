@@ -41,7 +41,7 @@ class Tautulli:
     def refresh_library(self, section_id):
         self.api.get_library_media_info(section_id=section_id, refresh=True)
 
-    def get_activity(self, section, library_items=None):
+    def get_activity(self, section, library_items=None, history_since=None):
         """
         Get watch activity for a library section.
 
@@ -50,6 +50,11 @@ class Tautulli:
 
         Args:
             section: Plex library section ID
+            library_items: Ignored (protocol compatibility).
+            history_since: Ignored (protocol compatibility). Tautulli
+                history is fetched in full; the parameter exists so
+                MediaCleaner can pass a window to providers that support
+                one (the direct-Plex provider) without special-casing.
 
         Returns:
             Dictionary mapping GUID to activity data (last_watched, title, year)

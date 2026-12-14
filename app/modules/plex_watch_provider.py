@@ -1,5 +1,6 @@
 # encoding: utf-8
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Dict, Optional
 
@@ -70,6 +71,26 @@ def _view_state_last_watched(item) -> Optional[datetime]:
     return last if watched else None
 
 
+# View state is read per item (a show walks its episodes over the API),
+# so merges fan out over a small thread pool. Defined once here; a Plex
+# server handles a handful of concurrent metadata requests easily.
+VIEW_STATE_MAX_WORKERS = 6
+
+
+def _safe_view_state_last_watched(item) -> Optional[datetime]:
+    """_view_state_last_watched that never raises.
+
+    One item whose metadata cannot be read must not lose the view state
+    of every other item in the library - it simply contributes nothing,
+    exactly as if its episodes could not be listed.
+    """
+    try:
+        return _view_state_last_watched(item)
+    except Exception as err:
+        logger.debug(f"Could not read view state for an item: {err}")
+        return None
+
+
 def _show_rating_key(item) -> Optional[str]:
     """Return the show rating key for an episode history entry.
 
@@ -106,7 +127,7 @@ class PlexWatchProvider:
     def refresh_library(self, section_id):
         self.plex.library.sectionByID(int(section_id)).refresh()
 
-    def get_activity(self, section, library_items=None) -> Dict[str, Dict]:
+    def get_activity(self, section, library_items=None, history_since=None) -> Dict[str, Dict]:
         """Get watch activity for a library section.
 
         Combines two sources into the same format as Tautulli: a dict keyed
@@ -122,8 +143,17 @@ class PlexWatchProvider:
            server owner's account). History plays that cannot be attributed
            to a show are ignored with a warning - they can no longer make a
            watched show look unwatched, because source 1 covers the show.
+
+        history_since, when given, bounds the history fetch (it is passed
+        to Plex as mindate): plays older than it cannot change any
+        decision for the library being processed, so they are not
+        fetched. View state (source 1) is not bounded - it is read from
+        the items themselves.
         """
-        history = self.plex.history(librarySectionID=int(section), maxresults=100000)
+        history_kwargs = {"librarySectionID": int(section), "maxresults": 100000}
+        if history_since is not None:
+            history_kwargs["mindate"] = history_since
+        history = self.plex.history(**history_kwargs)
 
         last_activity = {}
         unresolved_shows = set()
@@ -199,10 +229,24 @@ class PlexWatchProvider:
         Keyed exactly like the history-derived entries (GUID and rating
         key) so find_watched_data matches them the same way, keeping the
         newest last_watched from either source.
+
+        The per-item reads run on a small thread pool; the results are
+        merged back in library order, so the activity produced is
+        identical to a sequential walk.
         """
+        items = list(library_items)
+        if not items:
+            return
+        if len(items) == 1:
+            view_states = [_safe_view_state_last_watched(items[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=VIEW_STATE_MAX_WORKERS) as pool:
+                view_states = list(
+                    pool.map(_safe_view_state_last_watched, items)
+                )
+
         merged = 0
-        for item in library_items:
-            last_watched = _view_state_last_watched(item)
+        for item, last_watched in zip(items, view_states):
             if last_watched is None:
                 continue
             entry = {

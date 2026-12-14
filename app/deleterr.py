@@ -115,6 +115,7 @@ class Deleterr:
         self.configuration_failures = 0
         self.notification_sent = False
         self.library_failures = []  # (library name, error message) for each failed library
+        self.library_run_stats = []  # Per-library outcome dicts for last_run.json
 
         self.process_radarr()
         self.process_sonarr()
@@ -125,6 +126,68 @@ class Deleterr:
 
         # Send notification after all processing
         self._send_notification()
+
+        # Persist the run status next to the state file
+        self._write_last_run_status()
+
+    def _note_library_result(self, library_name, instance_name, instance_type,
+                             status, deleted_count=0, candidate_count=0):
+        """Record one library's outcome for the last_run.json status file."""
+        stats = getattr(self, "library_run_stats", None)
+        if stats is None:
+            stats = self.library_run_stats = []
+        stats.append({
+            "name": library_name,
+            "instance": instance_name,
+            "instance_type": instance_type,
+            "status": status,
+            "deleted": deleted_count,
+            "candidates": candidate_count,
+        })
+
+    def _write_last_run_status(self):
+        """Write last_run.json alongside the state file (best effort).
+
+        Outcome is "success" when nothing failed, "partial" when some
+        libraries failed but at least one was processed, and "failure"
+        when every library failed (or a fatal configuration error hit).
+        """
+        if self.has_fatal_errors() or (
+            self.libraries_failed and not self.libraries_processed
+        ):
+            outcome = "failure"
+        elif self.libraries_failed:
+            outcome = "partial"
+        else:
+            outcome = "success"
+        stats = getattr(self, "library_run_stats", [])
+        status = {
+            "start_time": (
+                self.run_result.start_time.isoformat()
+                if self.run_result.start_time else None
+            ),
+            "end_time": (
+                self.run_result.end_time.isoformat()
+                if self.run_result.end_time else None
+            ),
+            "outcome": outcome,
+            "dry_run": bool(self.run_result.is_dry_run),
+            "libraries": stats,
+            "totals": {
+                "processed": self.libraries_processed,
+                "failed": self.libraries_failed,
+                "deleted": len(self.run_result.deleted_items),
+                "candidates": sum(s.get("candidates", 0) for s in stats),
+            },
+            "errors": [
+                {"library": name, "error": message}
+                for name, message in self.library_failures
+            ],
+        }
+        try:
+            self.state_manager.write_last_run(status)
+        except Exception as e:
+            logger.error(f"Failed to write last run status: {e}")
 
     def _get_death_row_items(self, library, plex_library):
         """
@@ -487,6 +550,12 @@ class Deleterr:
             if plex_item:
                 candidate_by_plex_key[plex_item.ratingKey] = media_item
 
+        # Reverse lookup so deletions below can record the Plex rating key
+        # in the deletion manifest.
+        plex_key_by_media_id = {
+            id(item): key for key, item in candidate_by_plex_key.items()
+        }
+
         # Items to delete = intersection of death row AND current candidates
         items_to_delete = []
         if death_row_keys:
@@ -573,6 +642,13 @@ class Deleterr:
                         "Will retry on next run."
                     )
                     continue
+
+            # Reached only on a confirmed deletion, or in dry-run mode
+            # (where the entry is marked as a simulation).
+            self.media_cleaner._record_deletion(
+                library, media_type, media_item, is_dry_run,
+                plex_rating_key=plex_key_by_media_id.get(id(media_item)),
+            )
 
             deleted_items.append(media_item)
 
@@ -830,6 +906,7 @@ class Deleterr:
                 library_name = library.get("name", "Unknown")
                 logger.info(f"[{idx}/{total_libraries}] Processing library '{library_name}'")
                 library_start = time.time()
+                deleted_before = len(self.run_result.deleted_items)
 
                 if library.get("protected"):
                     logger.info(
@@ -837,6 +914,7 @@ class Deleterr:
                         "(nothing will be deleted)"
                     )
                     self.libraries_processed += 1
+                    self._note_library_result(library_name, name, "radarr", "protected")
                     continue
 
                 try:
@@ -878,6 +956,14 @@ class Deleterr:
                         all_preview.extend(preview)
 
                     self.libraries_processed += 1
+                    deleted_count = len(self.run_result.deleted_items) - deleted_before
+                    self._note_library_result(
+                        library_name, name, "radarr", "processed",
+                        deleted_count=deleted_count,
+                        candidate_count=deleted_count + (
+                            len(preview) if isinstance(preview, list) else 0
+                        ),
+                    )
                     # Log library completion time
                     library_duration = time.time() - library_start
                     logger.info(f"Library '{library_name}' completed in {logger.format_duration(library_duration)}")
@@ -887,6 +973,10 @@ class Deleterr:
                         for item in e.deleted_items:
                             self.run_result.add_deleted(DeletedItem.from_radarr(item, library_name, name))
                         e = e.error
+                    self._note_library_result(
+                        library_name, name, "radarr", "failed",
+                        deleted_count=len(self.run_result.deleted_items) - deleted_before,
+                    )
                     self._handle_library_failure(library_name, e)
 
             logger.log_freed_space(saved_space, "movie", self.config.settings.get("dry_run", True))
@@ -911,6 +1001,9 @@ class Deleterr:
                 # This fetch serves every library on the instance. Fail each
                 # affected library, then let the next instance run normally.
                 for library in libraries_for_instance:
+                    self._note_library_result(
+                        library.get("name", "Unknown"), name, "sonarr", "failed"
+                    )
                     self._handle_library_failure(library.get("name", "Unknown"), e)
                 continue
 
@@ -920,6 +1013,7 @@ class Deleterr:
                 library_name = library.get("name", "Unknown")
                 logger.info(f"[{idx}/{total_libraries}] Processing library '{library_name}'")
                 library_start = time.time()
+                deleted_before = len(self.run_result.deleted_items)
 
                 if library.get("protected"):
                     logger.info(
@@ -927,6 +1021,7 @@ class Deleterr:
                         "(nothing will be deleted)"
                     )
                     self.libraries_processed += 1
+                    self._note_library_result(library_name, name, "sonarr", "protected")
                     continue
 
                 try:
@@ -968,6 +1063,14 @@ class Deleterr:
                         all_preview.extend(preview)
 
                     self.libraries_processed += 1
+                    deleted_count = len(self.run_result.deleted_items) - deleted_before
+                    self._note_library_result(
+                        library_name, name, "sonarr", "processed",
+                        deleted_count=deleted_count,
+                        candidate_count=deleted_count + (
+                            len(preview) if isinstance(preview, list) else 0
+                        ),
+                    )
                     # Log library completion time
                     library_duration = time.time() - library_start
                     logger.info(f"Library '{library_name}' completed in {logger.format_duration(library_duration)}")
@@ -977,6 +1080,10 @@ class Deleterr:
                         for item in e.deleted_items:
                             self.run_result.add_deleted(DeletedItem.from_sonarr(item, library_name, name))
                         e = e.error
+                    self._note_library_result(
+                        library_name, name, "sonarr", "failed",
+                        deleted_count=len(self.run_result.deleted_items) - deleted_before,
+                    )
                     self._handle_library_failure(library_name, e)
 
             logger.log_freed_space(saved_space, "show", self.config.settings.get("dry_run", True))
@@ -1345,7 +1452,10 @@ class Deleterr:
         logger.info(separator)
 
     def _send_notification(self):
-        """Send notification with run results."""
+        """Send a notification for this run - only when there is something
+        to report: at least one deletion, or at least one failed library.
+        A quiet no-op run sends nothing. A notification failure is logged
+        and never affects the run's outcome."""
         if self.library_failures:
             self.run_result.failed_libraries = [
                 LibraryFailure(name, message) for name, message in self.library_failures
@@ -1359,8 +1469,13 @@ class Deleterr:
                     self.notification_sent = bool(self.notifications.send_run_failure(
                         error, is_dry_run=self.run_result.is_dry_run
                     ))
-                else:
+                elif self.run_result.deleted_items or self.library_failures:
                     self.notification_sent = bool(self.notifications.send_run_summary(self.run_result))
+                else:
+                    logger.debug(
+                        "Skipping run notification: nothing was deleted "
+                        "and no library failed"
+                    )
             except Exception as e:
                 logger.error(f"Failed to send notification: {e}")
 

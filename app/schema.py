@@ -604,6 +604,12 @@ class LibraryConfig(BaseModel):
         default=False,
         description="Allow watch-based rules to run when the library has zero watch history. Off by default: empty history makes everything look unwatched, so the library is skipped to avoid mass deletion",
     )
+    min_watch_activity_coverage: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description="Minimum fraction of the library's items that must have watch activity before watch-based rules may act. Below this, the library is skipped: partial watch data (e.g. a provider returning only some plays) makes the uncovered items look never-watched. Set to 0 to disable the coverage check",
+    )
     protected: bool = Field(
         default=False,
         description="Hard protection. A protected library is never processed: nothing in it is deleted, tagged for Leaving Soon, or removed by --free-up, regardless of any other rule. Use for archival libraries that must be kept forever",

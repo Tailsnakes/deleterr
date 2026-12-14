@@ -10,12 +10,17 @@ from app.modules.tautulli import Tautulli
 class WatchDataProvider(Protocol):
     """Protocol for watch data providers (Tautulli, Tracearr, Plex, etc.)."""
 
-    def get_activity(self, section: str, library_items=None) -> Dict[str, Dict]:
+    def get_activity(self, section: str, library_items=None, history_since=None) -> Dict[str, Dict]:
         """Get watch activity for a library section.
 
         library_items is an optional iterable of Plex items in that section.
         Tracearr uses it to keep only plays that belong to the library;
         Tautulli and Plex ignore it.
+
+        history_since is an optional datetime bounding how far back the
+        history fetch may reach (plays older than it cannot change any
+        decision for the library). The Plex provider passes it to Plex as
+        mindate; providers whose API has no equivalent may ignore it.
         """
         ...
 

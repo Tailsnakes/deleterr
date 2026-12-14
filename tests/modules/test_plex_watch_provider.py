@@ -524,3 +524,136 @@ class TestGetActivityViewState:
         result = provider.get_activity("2", library_items=[show])
 
         assert result["100"]["title"] == "Modern Family"
+
+
+class TestGetActivityHistoryWindow:
+    """history_since bounds the Plex history fetch via mindate (Task: speed).
+
+    Plays older than the window cannot change any decision for the
+    library, so they are not fetched. Without a window the fetch is
+    exactly as before (unbounded).
+    """
+
+    def _make_movie_item(self, guid, rating_key, title, year, viewed_at):
+        item = MagicMock()
+        item.type = "movie"
+        item.guid = guid
+        item.ratingKey = rating_key
+        item.title = title
+        item.year = year
+        item.viewedAt = viewed_at
+        return item
+
+    def test_history_window_is_passed_as_mindate(self, provider, mock_plex_server):
+        since = datetime(2025, 1, 1, 12, 0, 0)
+        mock_plex_server.history.return_value = []
+
+        provider.get_activity("1", history_since=since)
+
+        mock_plex_server.history.assert_called_once_with(
+            librarySectionID=1, maxresults=100000, mindate=since
+        )
+
+    def test_no_window_keeps_unbounded_fetch(self, provider, mock_plex_server):
+        mock_plex_server.history.return_value = []
+
+        provider.get_activity("1")
+
+        mock_plex_server.history.assert_called_once_with(
+            librarySectionID=1, maxresults=100000
+        )
+
+    def test_windowed_result_matches_unbounded_for_recent_plays(
+        self, provider, mock_plex_server
+    ):
+        viewed = datetime.now() - timedelta(days=2)
+        movie = self._make_movie_item(
+            "plex://movie/abc", 100, "Test Movie", 2020, viewed
+        )
+        mock_plex_server.history.return_value = [movie]
+        since = datetime.now() - timedelta(days=31)
+
+        windowed = provider.get_activity("1", history_since=since)
+        unbounded = provider.get_activity("1")
+
+        assert windowed == unbounded
+        assert windowed["plex://movie/abc"]["last_watched"] == viewed
+
+
+class TestParallelViewStateWalk:
+    """The view-state merge fans out over a thread pool (Task: speed).
+
+    Results must be identical to the sequential walk: newest episode
+    lastViewedAt wins per show, and one show whose episodes cannot be
+    listed contributes nothing without breaking the others.
+    """
+
+    def _shows(self):
+        t1 = datetime(2024, 3, 1, 20, 0, 0)
+        t2 = datetime(2024, 6, 15, 12, 0, 0)
+        t3 = datetime(2024, 9, 2, 8, 30, 0)
+        shows = [
+            _view_state_show(
+                "plex://show/a", 101, "Alpha", 2018,
+                episodes=[
+                    _view_state_episode(1, t1),
+                    _view_state_episode(2, t2),
+                ],
+            ),
+            _view_state_show(
+                "plex://show/b", 102, "Beta", 2020,
+                episodes=[_view_state_episode(0, None)],
+            ),
+            _view_state_show(
+                "plex://show/c", 103, "Gamma", 2021,
+                episodes=[_view_state_episode(4, t3)],
+            ),
+        ]
+        return shows, t2, t3
+
+    def test_multi_show_results_match_sequential_expectation(
+        self, provider, mock_plex_server
+    ):
+        shows, newest_alpha, gamma_time = self._shows()
+        mock_plex_server.history.return_value = []
+
+        result = provider.get_activity("2", library_items=shows)
+
+        assert result["101"]["last_watched"] == newest_alpha
+        assert result["plex://show/a"]["last_watched"] == newest_alpha
+        assert result["103"]["last_watched"] == gamma_time
+        assert result["plex://show/c"]["title"] == "Gamma"
+        # The never-watched show contributes nothing.
+        assert "102" not in result
+        assert "plex://show/b" not in result
+        assert len(result) == 4
+
+    def test_results_are_deterministic_across_runs(
+        self, provider, mock_plex_server
+    ):
+        shows, _, _ = self._shows()
+        mock_plex_server.history.return_value = []
+
+        first = provider.get_activity("2", library_items=shows)
+        second = provider.get_activity("2", library_items=shows)
+
+        assert first == second
+
+    def test_one_failing_show_does_not_break_others(
+        self, provider, mock_plex_server
+    ):
+        shows, newest_alpha, gamma_time = self._shows()
+        broken = _view_state_show(
+            "plex://show/broken", 199, "Broken", 2022, episodes=[]
+        )
+        broken.episodes.side_effect = RuntimeError("Plex unreachable")
+        mock_plex_server.history.return_value = []
+
+        result = provider.get_activity(
+            "2", library_items=[shows[0], broken, shows[2]]
+        )
+
+        assert result["101"]["last_watched"] == newest_alpha
+        assert result["103"]["last_watched"] == gamma_time
+        assert "199" not in result
+        assert "plex://show/broken" not in result
