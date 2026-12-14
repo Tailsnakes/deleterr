@@ -1081,6 +1081,8 @@ class MediaCleaner:
         oldest-watched first, like the show flow's candidates.
         """
         last_watched_threshold = library.get("last_watched_threshold")
+        # episodeFileId -> size in bytes, fetched once per file per run
+        episode_file_size_cache = {}
 
         plex_guid_item_pair = [
             (
@@ -1168,13 +1170,16 @@ class MediaCleaner:
                     watched_times.append(last_watched)
                     plex_file_episodes.append(plex_episode)
                 else:
-                    # Every episode in the file is matched and eligible
-                    file_size = 0
-                    for sonarr_episode in file_episodes:
-                        episode_file = sonarr_episode.get("episodeFile") or {}
-                        if episode_file.get("size"):
-                            file_size = episode_file["size"]
-                            break
+                    # Every episode in the file is matched and eligible.
+                    # The file's size lives on the separate episodeFile
+                    # resource: a Sonarr episode carries only
+                    # episodeFileId and does NOT embed an episodeFile
+                    # object, so the size must be fetched by file ID.
+                    file_size = self._get_episode_file_size(
+                        sonarr_instance,
+                        episode_file_id,
+                        episode_file_size_cache,
+                    )
                     label = ", ".join(
                         f"S{_as_int_or_none(ep.get('seasonNumber')):02d}"
                         f"E{_as_int_or_none(ep.get('episodeNumber')):02d}"
@@ -1200,6 +1205,41 @@ class MediaCleaner:
 
         candidates.sort(key=lambda candidate: candidate["oldest_watched"])
         return candidates
+
+    @staticmethod
+    def _get_episode_file_size(sonarr_instance, episode_file_id, cache):
+        """Size in bytes of one Sonarr episode file, cached per run.
+
+        Sonarr's episode resource carries only ``episodeFileId``; the
+        size lives on the separate episodeFile resource
+        (GET /api/v3/episodefile/{id}, field ``size``). Results -
+        including failures - are cached in ``cache`` (episodeFileId ->
+        size) so a file shared by several episodes, or appearing under
+        several shows, is fetched only once per run.
+
+        A failed lookup or a resource without a usable size degrades
+        to 0: a size lookup must never break candidate building.
+        """
+        if episode_file_id in cache:
+            return cache[episode_file_id]
+        size = 0
+        try:
+            episode_file = sonarr_instance.get_episode_file(episode_file_id)
+        except Exception as err:
+            logger.warning(
+                f"Could not fetch episode file {episode_file_id} from "
+                f"Sonarr to read its size ({err}); assuming 0 bytes"
+            )
+        else:
+            if isinstance(episode_file, dict):
+                size = _as_int_or_none(episode_file.get("size")) or 0
+            else:
+                logger.debug(
+                    f"Unexpected episode file resource for ID "
+                    f"{episode_file_id}: {episode_file!r}; assuming 0 bytes"
+                )
+        cache[episode_file_id] = size
+        return size
 
     @staticmethod
     def _plex_episodes_by_number(plex_show):

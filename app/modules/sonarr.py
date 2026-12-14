@@ -74,6 +74,9 @@ class DSonarr:
     def upd_episode_monitor(self, episode_ids, monitored):
         return self.instance.upd_episode_monitor(episode_ids, monitored)
 
+    def get_episode_file(self, episode_file_id):
+        return self.instance.get_episode_file(episode_file_id)
+
     def del_episode_file(self, episode_file_id):
         return self.instance.del_episode_file(episode_file_id)
 

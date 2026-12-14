@@ -103,7 +103,15 @@ def _plex_show(episodes, collections=()):
     return show
 
 
-def _sonarr_episode(ep_id, season, number, file_id, size=1000):
+def _sonarr_episode(ep_id, season, number, file_id):
+    """One Sonarr episode in the REAL API shape.
+
+    An episode resource carries only ``episodeFileId`` - it does NOT
+    embed an ``episodeFile`` object. The file's size lives on the
+    separate episodeFile resource (see ``_sonarr``'s get_episode_file).
+    (Regression: the original mocks embedded episodeFile with a size,
+    which hid the fact that real runs always read size 0.)
+    """
     return {
         "id": ep_id,
         "seriesId": 10,
@@ -112,7 +120,6 @@ def _sonarr_episode(ep_id, season, number, file_id, size=1000):
         "title": f"Episode {number}",
         "episodeFileId": file_id,
         "monitored": True,
-        "episodeFile": {"id": file_id, "size": size} if file_id else None,
     }
 
 
@@ -166,9 +173,29 @@ def _wire_cleaner(cleaner, plex_show, episode_activity):
     return plex_library
 
 
-def _sonarr(episodes):
+def _sonarr(episodes, file_sizes=None):
+    """Sonarr mock serving episodes and the episodeFile resource.
+
+    ``file_sizes`` maps episodeFileId -> size in bytes. The mock's
+    get_episode_file answers with the real episodeFile resource shape
+    ({"id", "size", "path"}); IDs missing from an explicitly given
+    mapping answer with a resource that has no size.
+    """
     sonarr = MagicMock()
     sonarr.get_episode.return_value = list(episodes)
+
+    def _get_episode_file(file_id):
+        if file_sizes is None:
+            return {"id": file_id, "size": 1000, "path": f"/tv/file-{file_id}.mkv"}
+        if file_id in file_sizes:
+            return {
+                "id": file_id,
+                "size": file_sizes[file_id],
+                "path": f"/tv/file-{file_id}.mkv",
+            }
+        return {"id": file_id, "path": f"/tv/file-{file_id}.mkv"}
+
+    sonarr.get_episode_file.side_effect = _get_episode_file
     return sonarr
 
 
@@ -190,10 +217,13 @@ class TestEpisodeFlow:
             "plex://episode/e1": _activity_entry(DAYS_AGO_30, title="Pilot", year=2024),
             "501": _activity_entry(DAYS_AGO_30, title="Pilot", year=2024),
         })
-        sonarr = _sonarr([
-            _sonarr_episode(1001, 1, 1, 900, size=111),
-            _sonarr_episode(1002, 1, 2, 901, size=222),
-        ])
+        sonarr = _sonarr(
+            [
+                _sonarr_episode(1001, 1, 1, 900),
+                _sonarr_episode(1002, 1, 2, 901),
+            ],
+            file_sizes={900: 111, 901: 222},
+        )
 
         saved, deleted, _preview = episode_cleaner.process_library(
             EPISODE_LIBRARY, sonarr, [SONARR_SHOW]
@@ -201,6 +231,9 @@ class TestEpisodeFlow:
 
         # Only the watched episode's file is deleted; it is then unmonitored
         sonarr.del_episode_file.assert_called_once_with(900)
+        # Its size came from the episodeFile resource, fetched by ID;
+        # the ineligible episode's file is never fetched
+        sonarr.get_episode_file.assert_called_once_with(900)
         sonarr.upd_episode_monitor.assert_called_once_with([1001], False)
         # The series itself is never removed
         sonarr.del_series.assert_not_called()
@@ -325,10 +358,13 @@ class TestEpisodeFlow:
             "501": _activity_entry(DAYS_AGO_30, title="Pilot", year=2024),
             "502": _activity_entry(DAYS_AGO_30, title="Second", year=2024),
         })
-        sonarr = _sonarr([
-            _sonarr_episode(1001, 1, 1, 900, size=500),
-            _sonarr_episode(1002, 1, 2, 900, size=500),
-        ])
+        sonarr = _sonarr(
+            [
+                _sonarr_episode(1001, 1, 1, 900),
+                _sonarr_episode(1002, 1, 2, 900),
+            ],
+            file_sizes={900: 500},
+        )
 
         saved, deleted, _ = episode_cleaner.process_library(
             EPISODE_LIBRARY, sonarr, [SONARR_SHOW]
@@ -336,6 +372,8 @@ class TestEpisodeFlow:
 
         # One file deletion, both episodes unmonitored, size counted once
         sonarr.del_episode_file.assert_called_once_with(900)
+        # The shared file's size is fetched only once for both episodes
+        sonarr.get_episode_file.assert_called_once_with(900)
         sonarr.upd_episode_monitor.assert_called_once_with([1001, 1002], False)
         assert saved == 500
         assert len(deleted) == 1
@@ -375,7 +413,9 @@ class TestEpisodeFlow:
         _wire_cleaner(episode_cleaner, plex_show, {
             "501": _activity_entry(DAYS_AGO_30, title="Pilot", year=2024),
         })
-        sonarr = _sonarr([_sonarr_episode(1001, 1, 1, 900, size=111)])
+        sonarr = _sonarr(
+            [_sonarr_episode(1001, 1, 1, 900)], file_sizes={900: 111}
+        )
 
         saved, deleted, _ = episode_cleaner.process_library(
             EPISODE_LIBRARY, sonarr, [SONARR_SHOW]
@@ -507,6 +547,89 @@ class TestEpisodeFlow:
         assert episode_cleaner.get_ordered_candidates(
             EPISODE_LIBRARY, MagicMock(), "show"
         ) == []
+
+
+class TestEpisodeFileSizeRealApiShape:
+    """Regression tests for the real Sonarr API shape.
+
+    BJ's first real episode-mode dry run reported every candidate as
+    "0 B": the code read the size from an embedded ``episodeFile``
+    object on the episode, which Sonarr's API never sends - an episode
+    carries only ``episodeFileId``, and the size lives on the separate
+    episodeFile resource. These tests pin the real shape end to end.
+    """
+
+    def _cleaner_with_watched_episode(self, episode_cleaner):
+        plex_show = _plex_show([
+            _plex_episode("plex://episode/e1", 501, 1, 1, "Pilot"),
+        ])
+        _wire_cleaner(episode_cleaner, plex_show, {
+            "501": _activity_entry(DAYS_AGO_30, title="Pilot", year=2024),
+        })
+        return episode_cleaner
+
+    def test_episode_fixtures_match_real_api_shape(self):
+        episode = _sonarr_episode(1001, 1, 1, 900)
+        assert "episodeFile" not in episode
+        assert episode["episodeFileId"] == 900
+
+    def test_preview_line_carries_episode_file_size(self, episode_cleaner):
+        """The dry-run preview line is formatted from the candidate's
+        size, which must be the episodeFile resource's size."""
+        episode_cleaner.config.settings["dry_run"] = True
+        self._cleaner_with_watched_episode(episode_cleaner)
+        sonarr = _sonarr(
+            [_sonarr_episode(1001, 1, 1, 900)], file_sizes={900: 123_456_789}
+        )
+
+        with patch("app.media_cleaner.logger") as mock_logger:
+            saved, deleted, _ = episode_cleaner.process_library(
+                EPISODE_LIBRARY, sonarr, [SONARR_SHOW]
+            )
+
+        assert saved == 123_456_789
+        assert deleted[0]["statistics"]["sizeOnDisk"] == 123_456_789
+        deletion_logs = mock_logger.log_deletion.call_args_list
+        assert len(deletion_logs) == 1
+        assert deletion_logs[0].kwargs["size_bytes"] == 123_456_789
+        assert deletion_logs[0].kwargs["extra_info"] == "S01E01"
+        (entry,) = _manifest_calls(episode_cleaner)
+        assert entry["size_bytes"] == 123_456_789
+
+    def test_episode_file_lookup_failure_degrades_to_zero(
+        self, episode_cleaner
+    ):
+        """A failing episodeFile lookup must not break the run: the
+        episode is still deleted, its size just counts as 0."""
+        self._cleaner_with_watched_episode(episode_cleaner)
+        sonarr = _sonarr([_sonarr_episode(1001, 1, 1, 900)])
+        sonarr.get_episode_file.side_effect = RuntimeError("Sonarr down")
+
+        saved, deleted, _ = episode_cleaner.process_library(
+            EPISODE_LIBRARY, sonarr, [SONARR_SHOW]
+        )
+
+        sonarr.del_episode_file.assert_called_once_with(900)
+        sonarr.upd_episode_monitor.assert_called_once_with([1001], False)
+        assert saved == 0
+        assert len(deleted) == 1
+        (entry,) = _manifest_calls(episode_cleaner)
+        assert entry["size_bytes"] == 0
+
+    def test_episode_file_without_size_degrades_to_zero(
+        self, episode_cleaner
+    ):
+        """An episodeFile resource with no size field counts as 0."""
+        self._cleaner_with_watched_episode(episode_cleaner)
+        sonarr = _sonarr([_sonarr_episode(1001, 1, 1, 900)], file_sizes={})
+
+        saved, deleted, _ = episode_cleaner.process_library(
+            EPISODE_LIBRARY, sonarr, [SONARR_SHOW]
+        )
+
+        sonarr.del_episode_file.assert_called_once_with(900)
+        assert saved == 0
+        assert len(deleted) == 1
 
 
 # ---------------------------------------------------------------------------
