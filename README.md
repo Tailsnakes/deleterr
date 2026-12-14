@@ -100,6 +100,28 @@ schedule:
   # cron: "0 0 * * 0,3"  # Sundays and Wednesdays at midnight
 ```
 
+### Windows (without Docker)
+
+Requires Python 3.12 or newer. From the folder you cloned/extracted Deleterr to, in PowerShell:
+
+```powershell
+.\install.ps1
+```
+
+The script creates a virtual environment in `.venv`, installs Deleterr into it, and copies `config/settings.yaml.example` to `config/settings.yaml` if you don't have one yet (it never overwrites an existing config). Then:
+
+```powershell
+# 1. Edit config\settings.yaml (Plex token, Sonarr/Radarr API keys)
+# 2. Validate the setup - checks the config and connectivity, deletes nothing:
+.venv\Scripts\deleterr.exe --validate
+# 3. Single run (keep dry_run: true in the config until you trust the output):
+.venv\Scripts\deleterr.exe --run-once
+```
+
+No `--config` flag is needed when running from the install folder: without one, Deleterr searches `./config/settings.yaml`, `./settings.yaml`, the install folder's `config/settings.yaml`, then `/config/settings.yaml` (the Docker layout), and reports every location it tried if none exists. For a daily run, create a Windows Task Scheduler task that runs `.venv\Scripts\deleterr.exe --run-once` with "Start in" set to the install folder.
+
+Manual equivalent of the script: `python -m venv .venv`, then `.venv\Scripts\python.exe -m pip install .` (dependencies are declared in `pyproject.toml`; a mirrored `requirements.txt` is included for tools that expect one).
+
 ### Portainer
 
 When deploying with Portainer, you may encounter a bind mount error like:

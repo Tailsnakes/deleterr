@@ -363,3 +363,164 @@ class TestPlexProviderShowHistoryOnDemand:
         )
 
         assert candidates == []
+def _view_state_movie(guid, rating_key, title, year, view_count, last_viewed_at):
+    """A library movie item carrying Plex view state (no history needed)."""
+    item = MagicMock()
+    item.type = "movie"
+    item.guid = guid
+    item.ratingKey = rating_key
+    item.title = title
+    item.year = year
+    item.viewCount = view_count
+    item.lastViewedAt = last_viewed_at
+    return item
+
+
+def _view_state_episode(view_count, last_viewed_at):
+    item = MagicMock()
+    item.type = "episode"
+    item.viewCount = view_count
+    item.lastViewedAt = last_viewed_at
+    return item
+
+
+def _view_state_show(guid, rating_key, title, year, episodes):
+    """A library show item; its view state lives on its episodes."""
+    item = MagicMock()
+    item.type = "show"
+    item.guid = guid
+    item.ratingKey = rating_key
+    item.title = title
+    item.year = year
+    item.viewCount = 0
+    item.lastViewedAt = None
+    item.episodes.return_value = episodes
+    return item
+
+
+class TestGetActivityViewState:
+    """Watch state derived from the library items themselves.
+
+    On servers where Plex's history feed omits the show links for episode
+    plays, history alone makes actively watched shows look unwatched. The
+    items' own view state (viewCount/lastViewedAt) is recorded on the
+    items and cannot lose that link, so it is merged into the activity.
+    """
+
+    def test_show_watched_via_episode_view_state_without_history_links(
+        self, provider, mock_plex_server
+    ):
+        """A show whose history plays are all unresolvable is still
+        reported watched, from its episodes' view state."""
+        watched_at = datetime(2024, 6, 15, 12, 0, 0)
+        show = _view_state_show(
+            "plex://show/abc", 100, "Paw Patrol", 2013,
+            episodes=[
+                _view_state_episode(0, None),
+                _view_state_episode(3, watched_at),
+            ],
+        )
+        # History has a play for the show but with no usable show link.
+        orphan = MagicMock()
+        orphan.type = "episode"
+        orphan.viewedAt = watched_at
+        orphan.grandparentTitle = "Paw Patrol"
+        orphan.grandparentYear = 2013
+        orphan.guid = None
+        orphan.grandparentGuid = None
+        orphan.grandparentRatingKey = None
+        orphan.grandparentKey = None
+        mock_plex_server.history.return_value = [orphan]
+
+        result = provider.get_activity("2", library_items=[show])
+
+        assert result["100"]["last_watched"] == watched_at
+        assert result["plex://show/abc"]["title"] == "Paw Patrol"
+
+    def test_show_last_watched_is_newest_episode(self, provider, mock_plex_server):
+        older = datetime(2024, 1, 1, 0, 0, 0)
+        newer = datetime(2024, 6, 15, 12, 0, 0)
+        show = _view_state_show(
+            "plex://show/abc", 100, "Test Show", 2019,
+            episodes=[
+                _view_state_episode(1, newer),
+                _view_state_episode(2, older),
+            ],
+        )
+        mock_plex_server.history.return_value = []
+
+        result = provider.get_activity("2", library_items=[show])
+
+        assert result["100"]["last_watched"] == newer
+
+    def test_never_watched_show_not_reported_watched(
+        self, provider, mock_plex_server
+    ):
+        show = _view_state_show(
+            "plex://show/abc", 100, "Unwatched Show", 2019,
+            episodes=[_view_state_episode(0, None), _view_state_episode(0, None)],
+        )
+        mock_plex_server.history.return_value = []
+
+        result = provider.get_activity("2", library_items=[show])
+
+        assert result == {}
+
+    def test_movie_watched_via_view_state(self, provider, mock_plex_server):
+        watched_at = datetime(2024, 6, 15, 12, 0, 0)
+        movie = _view_state_movie(
+            "plex://movie/abc", 300, "Test Movie", 2020, 2, watched_at
+        )
+        mock_plex_server.history.return_value = []
+
+        result = provider.get_activity("1", library_items=[movie])
+
+        assert result["300"]["last_watched"] == watched_at
+        assert result["plex://movie/abc"]["title"] == "Test Movie"
+
+    def test_movie_never_watched_not_reported(self, provider, mock_plex_server):
+        movie = _view_state_movie(
+            "plex://movie/abc", 300, "Test Movie", 2020, 0, None
+        )
+        mock_plex_server.history.return_value = []
+
+        result = provider.get_activity("1", library_items=[movie])
+
+        assert result == {}
+
+    def test_view_state_and_history_keep_newest(self, provider, mock_plex_server):
+        """A newer history play wins over an older view-state timestamp
+        and vice versa - the sources are merged, not prioritized."""
+        older = datetime(2024, 1, 1, 0, 0, 0)
+        newer = datetime(2024, 6, 15, 12, 0, 0)
+
+        history_movie = MagicMock()
+        history_movie.type = "movie"
+        history_movie.guid = "plex://movie/abc"
+        history_movie.ratingKey = 300
+        history_movie.title = "Test Movie"
+        history_movie.year = 2020
+        history_movie.viewedAt = newer
+        mock_plex_server.history.return_value = [history_movie]
+        movie = _view_state_movie(
+            "plex://movie/abc", 300, "Test Movie", 2020, 1, older
+        )
+
+        result = provider.get_activity("1", library_items=[movie])
+
+        assert result["300"]["last_watched"] == newer
+
+    def test_show_episodes_failure_falls_back_to_history(
+        self, provider, mock_plex_server
+    ):
+        """If a show's episodes cannot be listed, view state is skipped
+        for it and history-derived activity is still returned."""
+        show = _view_state_show(
+            "plex://show/abc", 100, "Modern Family", 2009, episodes=[]
+        )
+        show.episodes.side_effect = RuntimeError("not connected")
+        mock_plex_server.history.return_value = [_episode_history()]
+
+        result = provider.get_activity("2", library_items=[show])
+
+        assert result["100"]["title"] == "Modern Family"

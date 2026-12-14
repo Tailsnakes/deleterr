@@ -604,6 +604,10 @@ class LibraryConfig(BaseModel):
         default=False,
         description="Allow watch-based rules to run when the library has zero watch history. Off by default: empty history makes everything look unwatched, so the library is skipped to avoid mass deletion",
     )
+    protected: bool = Field(
+        default=False,
+        description="Hard protection. A protected library is never processed: nothing in it is deleted, tagged for Leaving Soon, or removed by --free-up, regardless of any other rule. Use for archival libraries that must be kept forever",
+    )
     apply_last_watch_threshold_to_collections: bool = Field(
         default=False,
         description="Apply last watched threshold to all items in the same collection",

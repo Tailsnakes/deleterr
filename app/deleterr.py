@@ -14,7 +14,7 @@ from app.modules.sonarr import DSonarr
 from app.modules.plex import PlexMediaServer
 
 from app import logger
-from app.config import hang_on_error, load_config
+from app.config import config_search_paths, hang_on_error, load_config, resolve_config_path
 from app.media_cleaner import ConfigurationError, MediaCleaner, PartialDeletionError, WatchDataError, parse_leaving_soon_duration
 from app.modules.mdblist import MdblistError
 from app.modules.trakt import TraktError
@@ -831,6 +831,14 @@ class Deleterr:
                 logger.info(f"[{idx}/{total_libraries}] Processing library '{library_name}'")
                 library_start = time.time()
 
+                if library.get("protected"):
+                    logger.info(
+                        f"Library '{library_name}' is protected - skipping "
+                        "(nothing will be deleted)"
+                    )
+                    self.libraries_processed += 1
+                    continue
+
                 try:
                     leaving_soon_config = library.get("leaving_soon")
 
@@ -912,6 +920,14 @@ class Deleterr:
                 library_name = library.get("name", "Unknown")
                 logger.info(f"[{idx}/{total_libraries}] Processing library '{library_name}'")
                 library_start = time.time()
+
+                if library.get("protected"):
+                    logger.info(
+                        f"Library '{library_name}' is protected - skipping "
+                        "(nothing will be deleted)"
+                    )
+                    self.libraries_processed += 1
+                    continue
 
                 try:
                     leaving_soon_config = library.get("leaving_soon")
@@ -1404,8 +1420,21 @@ def main():
     parser.add_argument(
         "--config",
         "--c",
-        default="/config/settings.yaml",
-        help="Path to the config file",
+        default=None,
+        help=(
+            "Path to the config file. Without one, Deleterr searches "
+            "./config/settings.yaml, ./settings.yaml, the install folder's "
+            "config/settings.yaml, then /config/settings.yaml (Docker)"
+        ),
+    )
+    parser.add_argument(
+        "--validate",
+        action="store_true",
+        help=(
+            "Validate the configuration and exit: checks the config against "
+            "the schema, verifies Plex/Sonarr/Radarr connectivity, and prints "
+            "what each library would do - without deleting anything"
+        ),
     )
     parser.add_argument(
         "--jw-providers", action="store_true", help="Gather JustWatch providers"
@@ -1446,7 +1475,29 @@ def main():
 
     args, unknown = parser.parse_known_args()
 
-    config = load_config(args.config)
+    config_path = resolve_config_path(args.config)
+    if config_path is None:
+        searched = "\n".join(f"  - {path}" for path in config_search_paths())
+        message = (
+            "No configuration file found. Searched:\n"
+            f"{searched}\n"
+            "Copy config/settings.yaml.example to one of these locations, "
+            "or pass --config <path>."
+        )
+        if args.validate:
+            logger.error(message)
+            sys.exit(1)
+        hang_on_error(message)
+
+    if args.validate:
+        if not os.path.isfile(config_path):
+            logger.error(f"Configuration file not found: {config_path}")
+            sys.exit(1)
+        from app.validation import run_validation
+
+        sys.exit(run_validation(config_path))
+
+    config = load_config(config_path)
     config.validate()
 
     # If providers flag is set, gather JustWatch providers and exit

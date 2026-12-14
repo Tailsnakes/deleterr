@@ -13,6 +13,8 @@ Before starting, ensure you have:
 - [ ] Docker installed on your system
 - [ ] (Optional) Tautulli installed and configured with API key - if not configured, Plex API is used for watch history
 
+**No Docker?** On Windows you can run Deleterr natively instead: install Python 3.12+, run `.\install.ps1` from the Deleterr folder (it creates a `.venv` and installs everything), edit `config\settings.yaml`, then check the setup with `.venv\Scripts\deleterr.exe --validate` and run it with `--run-once`. Without a `--config` flag, Deleterr finds `config\settings.yaml` next to where you run it - see the README's "Windows (without Docker)" section.
+
 ---
 
 ## Docker Compose Setup
@@ -228,7 +230,13 @@ When deploying with Portainer, you may encounter bind mount errors because Porta
 
 ## Verifying Configuration
 
-Run Deleterr once manually to verify your setup:
+The fastest check is validation mode - it verifies the config and every connection, prints what each library would do, and never deletes anything:
+
+```bash
+deleterr --validate
+```
+
+Or run Deleterr once manually to verify your setup:
 
 ```bash
 docker compose run --rm deleterr

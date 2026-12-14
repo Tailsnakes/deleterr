@@ -565,6 +565,13 @@ class MediaCleaner:
             ``path`` and its size (``sizeOnDisk`` for movies, ``statistics.sizeOnDisk``
             for shows), which on-demand cleanup uses for disk mapping and accounting.
         """
+        if library.get("protected"):
+            logger.info(
+                f"Library '{library.get('name')}' is protected - no candidates "
+                "(nothing will be deleted)"
+            )
+            return []
+
         plex_library = self.get_plex_library(library)
 
         if media_type == "movie":
@@ -601,6 +608,13 @@ class MediaCleaner:
                 - deleted_items: list of show data that was deleted
                 - preview_candidates: list of shows that would be deleted next
         """
+        if library.get("protected"):
+            logger.info(
+                f"Library '{library.get('name')}' is protected - skipping "
+                "(nothing will be deleted)"
+            )
+            return 0, [], []
+
         if not library_meets_disk_space_threshold(library, sonarr_instance):
             return 0, [], []
 
@@ -769,6 +783,13 @@ class MediaCleaner:
                 - deleted_items: list of movie data that was deleted
                 - preview_candidates: list of movies that would be deleted next
         """
+        if library.get("protected"):
+            logger.info(
+                f"Library '{library.get('name')}' is protected - skipping "
+                "(nothing will be deleted)"
+            )
+            return 0, [], []
+
         if not library_meets_disk_space_threshold(library, radarr_instance):
             return 0, [], []
 

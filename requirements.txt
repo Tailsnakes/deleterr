@@ -1,0 +1,16 @@
+# Runtime dependencies for pip-based installs.
+#
+# This mirrors [project] dependencies in pyproject.toml. The preferred
+# install is `pip install .` (or install.ps1 on Windows), which reads
+# pyproject.toml directly; this file exists for tools and workflows that
+# expect a requirements.txt. Keep the two in sync when dependencies change.
+PlexAPI==4.15.16
+pydantic>=2.14.0
+pyarr==5.2.0
+PyYAML==6.0.3
+requests==2.34.2
+tautulli==4.9.0.2190
+trakt.py==4.4.0
+simple-justwatch-python-api==0.13
+APScheduler>=3.11.3
+Jinja2>=3.1.6

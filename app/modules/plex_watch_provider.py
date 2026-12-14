@@ -21,6 +21,55 @@ class PlexWatchHistoryError(TautulliApiError):
     """
 
 
+def _coerce_datetime(value) -> Optional[datetime]:
+    """Normalize a plexapi timestamp attribute to a datetime.
+
+    plexapi already converts lastViewedAt to a datetime, but accept raw
+    epoch values too so plain dict-like items and test doubles work.
+    Anything else (None, Mock objects, strings) is not a timestamp.
+    """
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and value > 0:
+        return datetime.fromtimestamp(float(value))
+    return None
+
+
+def _view_state_last_watched(item) -> Optional[datetime]:
+    """Last-watched time from an item's own Plex view state, or None.
+
+    Plex records view state on the library items themselves (viewCount /
+    lastViewedAt), independent of the history feed. A show carries no
+    meaningful view state of its own, so its last watched time is the
+    newest lastViewedAt across its episodes.
+    """
+    last = _coerce_datetime(getattr(item, "lastViewedAt", None))
+    view_count = getattr(item, "viewCount", None)
+    watched = (
+        isinstance(view_count, int)
+        and not isinstance(view_count, bool)
+        and view_count > 0
+    ) or last is not None
+
+    if getattr(item, "type", None) == "show":
+        episodes_fn = getattr(item, "episodes", None)
+        if callable(episodes_fn):
+            try:
+                episodes = episodes_fn() or []
+            except Exception as err:  # e.g. item not connected to a server
+                logger.debug(f"Could not list episodes for view state: {err}")
+                episodes = []
+            for episode in episodes:
+                episode_last = _view_state_last_watched(episode)
+                if episode_last is not None and (last is None or episode_last > last):
+                    last = episode_last
+                    watched = True
+
+    return last if watched else None
+
+
 def _show_rating_key(item) -> Optional[str]:
     """Return the show rating key for an episode history entry.
 
@@ -60,14 +109,21 @@ class PlexWatchProvider:
     def get_activity(self, section, library_items=None) -> Dict[str, Dict]:
         """Get watch activity for a library section.
 
-        Fetches history from Plex and transforms into the same format as
-        Tautulli: a dict keyed by GUID and rating key, with values containing
-        last_watched, title, and year.
+        Combines two sources into the same format as Tautulli: a dict keyed
+        by GUID and rating key, with values containing last_watched, title,
+        and year.
+
+        1. The library items' own Plex view state (viewCount/lastViewedAt).
+           This is the authoritative source: it is recorded on the items
+           themselves, so it cannot lose the link between an episode play
+           and its show the way the history feed can.
+        2. Plex's history feed, which supplements view state (it covers
+           plays by every account, while item view state reflects the
+           server owner's account). History plays that cannot be attributed
+           to a show are ignored with a warning - they can no longer make a
+           watched show look unwatched, because source 1 covers the show.
         """
         history = self.plex.history(librarySectionID=int(section), maxresults=100000)
-
-        if not history:
-            return {}
 
         last_activity = {}
         unresolved_shows = set()
@@ -118,20 +174,57 @@ class PlexWatchProvider:
             # LOCAL PATCH (BJ, 2026-12-13): upstream raises PlexWatchHistoryError
             # here, which skips the entire library. Patched to a warning so the
             # library is processed and the unresolvable plays are ignored.
-            # RISK: a show whose plays are ALL unresolved will look unwatched.
-            # This warning lists every such show (upstream truncated to 5) -
-            # check the list against the library before ever disabling dry_run.
+            # Since the view-state merge below, a show named here is only at
+            # risk of looking unwatched if its plays came from an account
+            # other than the server owner's AND none of its episodes carry
+            # view state. This warning lists every such show (upstream
+            # truncated to 5).
             names = ", ".join(sorted(str(n) for n in unresolved_shows))
             logger.warning(
                 f"Plex watch history for section {section} has episode plays that "
                 f"can't be matched to a show ({names}). Those plays are "
-                f"being IGNORED and the library processed anyway. Any show named "
-                f"here that is still in the library has had its watch history "
-                f"disregarded."
+                f"being IGNORED and the library processed anyway. Shows are "
+                f"still credited via their own Plex view state where present."
             )
+
+        if library_items:
+            self._merge_view_state(last_activity, library_items)
 
         logger.debug("Processed %d unique items from Plex history", len(last_activity))
         return last_activity
+
+    def _merge_view_state(self, last_activity, library_items):
+        """Merge each library item's own Plex view state into the activity.
+
+        Keyed exactly like the history-derived entries (GUID and rating
+        key) so find_watched_data matches them the same way, keeping the
+        newest last_watched from either source.
+        """
+        merged = 0
+        for item in library_items:
+            last_watched = _view_state_last_watched(item)
+            if last_watched is None:
+                continue
+            entry = {
+                "last_watched": last_watched,
+                "title": getattr(item, "title", None),
+                "year": getattr(item, "year", None),
+            }
+            guid = getattr(item, "guid", None)
+            if isinstance(guid, str) and guid:
+                self._update_if_newer(last_activity, guid, entry)
+            rating_key = getattr(item, "ratingKey", None)
+            if isinstance(rating_key, bool):
+                rating_key = None
+            if isinstance(rating_key, int) or (
+                isinstance(rating_key, str) and rating_key.isdigit()
+            ):
+                self._update_if_newer(last_activity, str(rating_key), entry)
+            merged += 1
+        if merged:
+            logger.debug(
+                "Merged Plex view state for %d library items", merged
+            )
 
     def has_user_watched(self, section, rating_key, grandparent_rating_key, user):
         """Check if a specific user has watched a media item.

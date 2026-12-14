@@ -129,6 +129,49 @@ def exit_for_restart(msg):
     sys.exit(1)
 
 
+def config_search_paths():
+    """Candidate settings.yaml locations, in the order they are tried when
+    no --config path is given.
+
+    The current directory comes first so a local (e.g. Windows) install run
+    from its own folder finds config/settings.yaml there; the Docker
+    layout (/config/settings.yaml) is kept last for containers.
+    """
+    candidates = [
+        os.path.join(os.getcwd(), "config", "settings.yaml"),
+        os.path.join(os.getcwd(), "settings.yaml"),
+        os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "config",
+            "settings.yaml",
+        ),
+        "/config/settings.yaml",
+    ]
+    seen = set()
+    paths = []
+    for candidate in candidates:
+        normalized = os.path.normpath(candidate)
+        if normalized not in seen:
+            seen.add(normalized)
+            paths.append(normalized)
+    return paths
+
+
+def resolve_config_path(explicit_path=None):
+    """Resolve the config file to load.
+
+    An explicit --config path is used as given. Without one, the first
+    existing file from config_search_paths() wins; returns None when no
+    candidate exists.
+    """
+    if explicit_path:
+        return explicit_path
+    for candidate in config_search_paths():
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
 def load_config(config_file):
     try:
         full_path = os.path.abspath(config_file)
@@ -659,6 +702,11 @@ class Config:
             )
 
         for library in libraries:
+            if library.get("protected"):
+                logger.info(
+                    f"Library '{library.get('name')}' is protected: it will never "
+                    "be processed and nothing in it will be deleted."
+                )
             self.validate_library_connections(library)
             self.validate_disk_size_threshold(library)
             self.validate_trakt_configuration(library, trakt_configured)

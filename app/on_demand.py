@@ -266,6 +266,12 @@ class OnDemandCleaner:
         series_cache = {}
 
         for library in self.config.settings.get("libraries", []):
+            if library.get("protected"):
+                logger.info(
+                    f"Library '{library.get('name', 'Unknown')}' is protected - "
+                    "skipping (nothing will be deleted)"
+                )
+                continue
             instance, media_type, all_data = self._resolve_library(library, series_cache)
             if instance is None:
                 continue

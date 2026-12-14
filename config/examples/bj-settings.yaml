@@ -1,0 +1,111 @@
+# =============================================================================
+# BJ's Deleterr configuration (Windows, non-Docker)
+#
+# Use case:
+#   * TV shows are deleted 24-48 hours after they are watched.
+#   * Elijah's shows are archival and must NEVER be deleted.
+#   * Movies are deleted manually only - never by a scheduled run.
+#
+# Copy this file to config/settings.yaml and replace the placeholder
+# credentials (YOUR_*) with the real ones. Keep dry_run: true until a
+# dry-run's "would be deleted" list has been reviewed and trusted.
+# =============================================================================
+
+# Plex connection details.
+# No tautulli/tracearr section: watch status comes from Plex directly.
+# The direct-Plex provider reads each item's own Plex view state
+# (viewCount/lastViewedAt), so watched shows are credited even when
+# Plex's history feed cannot attribute an episode play to its show.
+plex:
+  url: "http://localhost:32400"
+  token: "YOUR_PLEX_TOKEN"
+
+# Sonarr connection details. The instance name must match the `sonarr:`
+# value used by the library entries below.
+sonarr:
+  - name: "Sonarr"
+    url: "http://localhost:8989"
+    api_key: "YOUR_SONARR_API_KEY"
+
+# Radarr is configured so movies can be managed manually (e.g. a one-off
+# run with a separate movies-only config), but NO library entry below
+# references it - see the note at the bottom of this file.
+radarr:
+  - name: "Radarr"
+    url: "http://localhost:7878"
+    api_key: "YOUR_RADARR_API_KEY"
+
+# Safety first: while true, Deleterr only logs what it would delete.
+dry_run: true
+
+ssl_verify: false
+
+# Seconds to wait between deletions, to avoid overloading Plex.
+action_delay: 25
+
+# The built-in scheduler stays off: on Windows, Task Scheduler runs
+# `deleterr --run-once --config config\settings.yaml` once a day.
+# (To use the built-in scheduler instead, set enabled: true and
+# schedule: "daily" here and just start `deleterr` once.)
+scheduler:
+  enabled: false
+
+libraries:
+  # ---------------------------------------------------------------------
+  # TV Shows: delete 24-48h after watching.
+  #
+  # watch_status: watched means ONLY shows that have been watched are
+  # ever deleted - a never-watched show is untouchable here.
+  # last_watched_threshold is in whole days: a show becomes eligible
+  # once its last watch is at least 1 day (24h) old, and the daily run
+  # then deletes it within the following 24h - i.e. 24-48h after it was
+  # watched. There is deliberately NO added_at_threshold: when a show
+  # was added to the library must not delay deleting it after a watch.
+  # ---------------------------------------------------------------------
+  - name: "TV Shows"
+    sonarr: "Sonarr"
+    action_mode: "delete"
+    watch_status: watched
+    last_watched_threshold: 1
+    max_actions_per_run: 10
+    exclude:
+      # Elijah's shows are protected by several independent layers:
+      # 1. Any show in the "Elijah's Shows" Plex collection is excluded.
+      collections: ["Elijah's Shows"]
+      # 2. Any show labelled "keep" in Plex is excluded.
+      plex_labels: ["keep"]
+      sonarr:
+        # 3. Any series whose files live under the Elijah's Shows root
+        #    folder (D:\Elijah's Shows) is excluded by path.
+        paths: ["Elijah"]
+
+  # ---------------------------------------------------------------------
+  # Elijah's Shows: ARCHIVAL - never deleted.
+  #
+  # This entry exists to state the intent in config. `protected: true`
+  # is a hard guarantee in code: a protected library is skipped by the
+  # scheduled run, by Leaving Soon tagging, and by --free-up, no matter
+  # what other rules say. (The library would also be safe unlisted -
+  # Deleterr only processes libraries named in this file - but listing
+  # it as protected means even a future edit adding deletion rules to
+  # this entry cannot delete anything.)
+  # ---------------------------------------------------------------------
+  - name: "Elijah's Shows"
+    sonarr: "Sonarr"
+    action_mode: "delete"
+    protected: true
+
+# =============================================================================
+# Movies: MANUAL DELETION ONLY.
+#
+# There is deliberately no "Movies" library entry above. Deleterr only
+# processes libraries listed in this file, so the daily scheduled run
+# can never delete a movie. To delete movies manually, either remove
+# them in Radarr directly, or run Deleterr once with a separate
+# movies-only config file:
+#
+#   deleterr --run-once --config config\movies-manual.yaml
+#
+# Do NOT add a Movies entry to this file - that would put movies on the
+# daily schedule.
+# =============================================================================
