@@ -251,20 +251,66 @@ class TestEpisodeHistoryShowIdentity:
 
         assert result["100"]["last_watched"] == datetime.fromtimestamp(1759500000)
 
-    def test_unresolvable_show_fails_safe(self, provider, mock_plex_server):
-        """Plays that can't be tied to a show must not make shows look unwatched."""
+    def test_unresolvable_show_warns_and_continues(
+        self, provider, mock_plex_server, caplog
+    ):
+        """Fork behaviour (replaces upstream's fail-safe raise): plays that
+        can't be tied to a show are ignored with a warning naming the show,
+        and resolvable plays are still returned. Upstream raised
+        PlexWatchHistoryError here, which skipped the whole library; on
+        servers where most Plex history lacks show attribution that made
+        the direct-Plex provider unusable.
+        """
+        import logging
+
         from app.modules.plex_watch_provider import PlexWatchHistoryError
         from app.modules.tautulli import TautulliApiError
 
         mock_plex_server.history.return_value = [
             _episode_history(),
-            _episode_history(grandparentKey=None, viewedAt="1759600000"),
+            _episode_history(
+                grandparentKey=None,
+                grandparentTitle="Ghost Show",
+                viewedAt="1759600000",
+            ),
         ]
 
-        with pytest.raises(PlexWatchHistoryError, match="Modern Family"):
-            provider.get_activity("2")
-        # Existing per-library handlers (scheduled run and --free-up) catch it
+        with caplog.at_level(logging.WARNING, logger="deleterr"):
+            result = provider.get_activity("2")
+
+        # The resolvable play is still returned
+        assert "100" in result
+        assert result["100"]["title"] == "Modern Family"
+        # The unresolvable play is ignored, with a warning naming its show
+        assert "Ghost Show" in caplog.text
+        assert "being IGNORED" in caplog.text
+        # The error type still exists for the per-library handlers that
+        # reference it (scheduled run and --free-up)
         assert issubclass(PlexWatchHistoryError, TautulliApiError)
+
+    def test_unresolvable_warning_names_every_show(
+        self, provider, mock_plex_server, caplog
+    ):
+        """The warning lists ALL unresolvable shows (upstream truncated to 5),
+        so the list can be checked against the library before trusting the
+        watched/unwatched verdicts."""
+        import logging
+
+        mock_plex_server.history.return_value = [
+            _episode_history(
+                grandparentKey=None,
+                grandparentTitle=f"Ghost Show {i}",
+                viewedAt="1759600000",
+            )
+            for i in range(7)
+        ]
+
+        with caplog.at_level(logging.WARNING, logger="deleterr"):
+            result = provider.get_activity("2")
+
+        assert result == {}
+        for i in range(7):
+            assert f"Ghost Show {i}" in caplog.text
 
     def test_recently_watched_show_matches_plex_show(self, provider, mock_plex_server):
         from app.media_cleaner import find_watched_data

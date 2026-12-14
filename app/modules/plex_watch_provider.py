@@ -124,7 +124,7 @@ class PlexWatchProvider:
             names = ", ".join(sorted(str(n) for n in unresolved_shows))
             logger.warning(
                 f"Plex watch history for section {section} has episode plays that "
-                f"can't be matched to a show ({names}). [PATCHED] Those plays are "
+                f"can't be matched to a show ({names}). Those plays are "
                 f"being IGNORED and the library processed anyway. Any show named "
                 f"here that is still in the library has had its watch history "
                 f"disregarded."
