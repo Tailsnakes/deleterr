@@ -95,7 +95,8 @@ def main() -> int:
     for series in matches:
         print(f"Sonarr: '{series.get('title')}' ({series.get('year')}) "
               f"id={series.get('id')} tvdb={series.get('tvdbId')} "
-              f"path={series.get('path')} monitored={series.get('monitored')}")
+              f"path={series.get('path')} monitored={series.get('monitored')} "
+              f"seriesType={series.get('seriesType')}")
         episodes = requests.get(f"{base}/api/v3/episode",
                                 params={"seriesId": series["id"]},
                                 headers=headers, timeout=30).json()
