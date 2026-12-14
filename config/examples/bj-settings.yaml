@@ -2,7 +2,8 @@
 # BJ's Deleterr configuration (Windows, non-Docker)
 #
 # Use case:
-#   * TV shows are deleted 24-48 hours after they are watched.
+#   * TV episodes are deleted 24-48 hours after they are watched
+#     (episode_mode: the series itself is kept, only watched episodes go).
 #   * Elijah's shows are archival and must NEVER be deleted.
 #   * Movies are deleted manually only - never by a scheduled run.
 #
@@ -52,21 +53,30 @@ scheduler:
 
 libraries:
   # ---------------------------------------------------------------------
-  # TV Shows: delete 24-48h after watching.
+  # TV Shows: delete each EPISODE 24-48h after it is watched.
   #
-  # watch_status: watched means ONLY shows that have been watched are
-  # ever deleted - a never-watched show is untouchable here.
-  # last_watched_threshold is in whole days: a show becomes eligible
-  # once its last watch is at least 1 day (24h) old, and the daily run
-  # then deletes it within the following 24h - i.e. 24-48h after it was
-  # watched. There is deliberately NO added_at_threshold: when a show
-  # was added to the library must not delay deleting it after a watch.
+  # episode_mode: true switches this library from Deleterr's usual
+  # whole-series deletion to per-episode deletion:
+  #   * An episode file is deleted once EVERY episode stored in it was
+  #     watched at least last_watched_threshold days ago. With the
+  #     1-day threshold below and a daily run, an episode disappears
+  #     24-48h after it was watched.
+  #   * The series itself is NEVER removed and stays monitored, so new
+  #     episodes keep being grabbed. Each deleted episode is
+  #     unmonitored in Sonarr, so Sonarr won't re-grab it.
+  #   * Unwatched episodes are never touched, and neither is an
+  #     episode Deleterr cannot match confidently in Plex.
+  # watch_status: watched + episode_mode means only watched episodes
+  # are ever deleted - a never-watched episode is untouchable here.
+  # There is deliberately NO added_at_threshold: when an episode was
+  # added to the library must not delay deleting it after a watch.
   # ---------------------------------------------------------------------
   - name: "TV Shows"
     sonarr: "Sonarr"
     action_mode: "delete"
     watch_status: watched
     last_watched_threshold: 1
+    episode_mode: true
     max_actions_per_run: 10
     exclude:
       # Elijah's shows are protected by several independent layers:

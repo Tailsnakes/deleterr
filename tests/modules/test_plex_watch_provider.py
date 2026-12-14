@@ -657,3 +657,121 @@ class TestParallelViewStateWalk:
         assert result["103"]["last_watched"] == gamma_time
         assert "199" not in result
         assert "plex://show/broken" not in result
+
+
+def _episode_with_identity(guid, rating_key, title, view_count, last_viewed_at):
+    """A library episode item with identity + view state."""
+    item = MagicMock()
+    item.type = "episode"
+    item.guid = guid
+    item.ratingKey = rating_key
+    item.title = title
+    item.year = 2024
+    item.viewCount = view_count
+    item.lastViewedAt = last_viewed_at
+    return item
+
+
+def _history_episode(guid, rating_key, title, viewed_at, show_rating_key=200):
+    """A history entry for an episode play (carries the EPISODE's own
+    guid/ratingKey, plus the show links get_activity uses)."""
+    item = MagicMock()
+    item.type = "episode"
+    item.guid = guid
+    item.ratingKey = rating_key
+    item.title = title
+    item.year = 2024
+    item.viewedAt = viewed_at
+    item.grandparentTitle = "Test Show"
+    item.grandparentYear = 2019
+    item.grandparentGuid = "plex://show/abc"
+    item.grandparentRatingKey = show_rating_key
+    item.grandparentKey = f"/library/metadata/{show_rating_key}"
+    return item
+
+
+class TestGetEpisodeActivity:
+    """Per-episode activity for episode mode: keyed by the EPISODE's own
+    GUID and rating key (never the show's), merged from view state and
+    history with newest-wins, exactly like get_activity."""
+
+    def test_episode_activity_from_view_state(self, provider, mock_plex_server):
+        watched_at = datetime(2024, 6, 15, 12, 0, 0)
+        show = _view_state_show(
+            "plex://show/abc", 100, "Test Show", 2019,
+            episodes=[
+                _episode_with_identity("plex://episode/e1", 501, "Pilot", 2, watched_at),
+                _episode_with_identity("plex://episode/e2", 502, "Second", 0, None),
+            ],
+        )
+        mock_plex_server.history.return_value = []
+
+        result = provider.get_episode_activity("2", library_items=[show])
+
+        assert result["plex://episode/e1"]["last_watched"] == watched_at
+        assert result["501"]["last_watched"] == watched_at
+        # The unwatched episode has no activity at all
+        assert "plex://episode/e2" not in result
+        assert "502" not in result
+        # And nothing is keyed at show level
+        assert "100" not in result
+        assert "plex://show/abc" not in result
+
+    def test_episode_activity_from_history(self, provider, mock_plex_server):
+        watched_at = datetime(2024, 6, 15, 12, 0, 0)
+        mock_plex_server.history.return_value = [
+            _history_episode("plex://episode/e1", 501, "Pilot", watched_at)
+        ]
+
+        result = provider.get_episode_activity("2")
+
+        assert result["plex://episode/e1"]["last_watched"] == watched_at
+        assert result["501"]["last_watched"] == watched_at
+        # The play is NOT credited to the show (that is get_activity's job)
+        assert "200" not in result
+        assert "plex://show/abc" not in result
+
+    def test_episode_activity_newest_wins_across_sources(
+        self, provider, mock_plex_server
+    ):
+        older = datetime(2024, 1, 1, 0, 0, 0)
+        newer = datetime(2024, 6, 15, 12, 0, 0)
+        show = _view_state_show(
+            "plex://show/abc", 100, "Test Show", 2019,
+            episodes=[
+                _episode_with_identity("plex://episode/e1", 501, "Pilot", 1, newer),
+            ],
+        )
+        mock_plex_server.history.return_value = [
+            _history_episode("plex://episode/e1", 501, "Pilot", older)
+        ]
+
+        result = provider.get_episode_activity("2", library_items=[show])
+
+        assert result["501"]["last_watched"] == newer
+
+    def test_episode_activity_ignores_non_episodes(
+        self, provider, mock_plex_server
+    ):
+        movie = MagicMock()
+        movie.type = "movie"
+        movie.guid = "plex://movie/abc"
+        movie.ratingKey = 300
+        movie.title = "Test Movie"
+        movie.year = 2020
+        movie.viewedAt = datetime(2024, 6, 15, 12, 0, 0)
+        mock_plex_server.history.return_value = [movie]
+
+        result = provider.get_episode_activity("2")
+
+        assert result == {}
+
+    def test_episode_activity_history_window(self, provider, mock_plex_server):
+        since = datetime(2024, 1, 1, 0, 0, 0)
+        mock_plex_server.history.return_value = []
+
+        provider.get_episode_activity("2", history_since=since)
+
+        mock_plex_server.history.assert_called_once_with(
+            librarySectionID=2, maxresults=100000, mindate=since
+        )

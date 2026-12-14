@@ -55,11 +55,25 @@ class DeletionManifest:
         tmdb_id=None,
         tvdb_id=None,
         imdb_id=None,
+        series_title=None,
+        series_id=None,
+        season_number=None,
+        episode_number=None,
+        episode_title=None,
+        episode_file_id=None,
     ):
         """Append one deletion entry. Returns True on success.
 
         Never raises: a manifest failure is logged and the run continues
         without the entry.
+
+        The series_*/season_*/episode_* fields are only used for
+        media_type "episode" entries (episode mode): title carries the
+        series title (as for show entries), arr_id the Sonarr EPISODE
+        id, and the extra fields identify the series, the episode, and
+        the Sonarr episode file that was deleted. size_bytes is the
+        size of that episode file (shared by every episode entry
+        recorded for the same multi-episode file).
         """
         entry = {
             "timestamp": datetime.now().isoformat(),
@@ -79,6 +93,17 @@ class DeletionManifest:
             "size_bytes": size_bytes or 0,
             "dry_run": bool(dry_run),
         }
+        if media_type == "episode":
+            entry.update(
+                {
+                    "series_title": series_title,
+                    "series_id": series_id,
+                    "season_number": season_number,
+                    "episode_number": episode_number,
+                    "episode_title": episode_title,
+                    "episode_file_id": episode_file_id,
+                }
+            )
         try:
             directory = os.path.dirname(self._manifest_file)
             if directory:

@@ -29,6 +29,9 @@ def test_bj_example_config_loads():
     assert tv["watch_status"] == "watched"
     assert tv["last_watched_threshold"] == 1
     assert "added_at_threshold" not in tv
+    # ...per EPISODE, not per series: episode mode keeps the series and
+    # deletes each episode 24-48h after it was watched.
+    assert tv["episode_mode"] is True
 
     # Elijah's Shows: archival, hard-protected in code.
     assert libraries["Elijah's Shows"]["protected"] is True

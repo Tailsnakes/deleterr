@@ -614,6 +614,10 @@ class LibraryConfig(BaseModel):
         default=False,
         description="Hard protection. A protected library is never processed: nothing in it is deleted, tagged for Leaving Soon, or removed by --free-up, regardless of any other rule. Use for archival libraries that must be kept forever",
     )
+    episode_mode: bool = Field(
+        default=False,
+        description="Sonarr libraries only. Delete individual watched EPISODES instead of whole series: an episode file is deleted once every episode it contains was watched at least last_watched_threshold days ago, and each deleted episode is unmonitored in Sonarr so it is not re-grabbed. The series itself is never removed or unmonitored, and unwatched episodes are never touched. Only watched episodes are ever deleted in this mode. Leaving Soon is ignored in episode mode (it tags whole shows, which episode mode never deletes)",
+    )
     apply_last_watch_threshold_to_collections: bool = Field(
         default=False,
         description="Apply last watched threshold to all items in the same collection",
@@ -656,6 +660,15 @@ class LibraryConfig(BaseModel):
             raise ValueError("Either radarr or sonarr must be set")
         if self.radarr and self.sonarr:
             raise ValueError("Only one of radarr or sonarr can be set")
+        return self
+
+    @model_validator(mode="after")
+    def check_episode_mode_sonarr_only(self):
+        if self.episode_mode and self.radarr:
+            raise ValueError(
+                "episode_mode is only supported for Sonarr libraries "
+                "(Radarr libraries contain movies, which have no episodes)"
+            )
         return self
 
     @model_validator(mode="after")

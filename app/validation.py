@@ -50,7 +50,14 @@ def describe_library(library):
     if library.get("added_at_threshold") is not None:
         parts.append(f"added_at_threshold={library['added_at_threshold']}d")
     parts.append(f"max_actions_per_run={library.get('max_actions_per_run', 10)}")
-    if library.get("leaving_soon"):
+    if library.get("episode_mode"):
+        parts.append(
+            "episode_mode: watched episodes are deleted individually, "
+            "the series is kept and stays monitored"
+        )
+        if library.get("leaving_soon"):
+            parts.append("leaving_soon IGNORED in episode mode")
+    elif library.get("leaving_soon"):
         parts.append("leaving_soon enabled")
     exclude = library.get("exclude") or {}
     counts = {

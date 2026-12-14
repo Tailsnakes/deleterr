@@ -223,6 +223,71 @@ class PlexWatchProvider:
         logger.debug("Processed %d unique items from Plex history", len(last_activity))
         return last_activity
 
+    def get_episode_activity(self, section, library_items=None, history_since=None) -> Dict[str, Dict]:
+        """Get per-episode watch activity for a library section.
+
+        Unlike get_activity - which credits episode plays to their SHOW -
+        this keys activity by the EPISODE's own GUID and rating key, so
+        callers (episode mode) can decide per episode. The two sources
+        are merged exactly like get_activity, newest last_watched wins:
+
+        1. Each episode's own Plex view state (viewCount/lastViewedAt),
+           read from the episodes of the shows in library_items. This is
+           the authoritative source, as in get_activity.
+        2. Plex's history feed: an episode play carries the episode's
+           own guid/ratingKey, so unlike show attribution it keys the
+           episode directly and cannot be lost.
+
+        Non-episode items never appear in the result.
+        """
+        history_kwargs = {"librarySectionID": int(section), "maxresults": 100000}
+        if history_since is not None:
+            history_kwargs["mindate"] = history_since
+        history = self.plex.history(**history_kwargs)
+
+        episode_activity = {}
+        for item in history:
+            if item.type != "episode":
+                continue
+            viewed_at = item.viewedAt
+            if not viewed_at:
+                continue
+            if isinstance(viewed_at, datetime):
+                last_watched = viewed_at
+            else:
+                last_watched = datetime.fromtimestamp(float(viewed_at))
+
+            entry = {
+                "last_watched": last_watched,
+                "title": item.title,
+                "year": getattr(item, "year", None),
+            }
+            guid = getattr(item, "guid", None)
+            if guid:
+                self._update_if_newer(episode_activity, guid, entry)
+            rating_key = getattr(item, "ratingKey", None)
+            if rating_key:
+                self._update_if_newer(episode_activity, str(rating_key), entry)
+
+        if library_items:
+            episodes = []
+            for show in library_items:
+                episodes_fn = getattr(show, "episodes", None)
+                if not callable(episodes_fn):
+                    continue
+                try:
+                    episodes.extend(episodes_fn() or [])
+                except Exception as err:  # e.g. item not connected to a server
+                    logger.debug(
+                        f"Could not list episodes for episode activity: {err}"
+                    )
+            self._merge_view_state(episode_activity, episodes)
+
+        logger.debug(
+            "Processed %d unique episodes from Plex", len(episode_activity)
+        )
+        return episode_activity
+
     def _merge_view_state(self, last_activity, library_items):
         """Merge each library item's own Plex view state into the activity.
 

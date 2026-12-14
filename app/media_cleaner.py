@@ -169,6 +169,22 @@ def normalize_title(title: str) -> str:
     return normalized
 
 
+def _as_int_or_none(value):
+    """Coerce a season/episode number to int, or None if not a real number.
+
+    Plex and Sonarr both report plain ints, but test doubles and partial
+    metadata can carry anything; a value that is not a number can never
+    be matched confidently.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return None
+
+
 class PlexLibraryIndex:
     """
     Index for O(1) lookups of Plex media items by various identifiers.
@@ -537,6 +553,30 @@ class MediaCleaner:
             history_since=self._history_window_start(library),
         )
 
+    def get_episode_activity(self, library, plex_library):
+        """Per-episode watch activity for episode mode.
+
+        Only the direct-Plex provider exposes episode-level activity
+        (get_episode_activity). With any other provider there is no
+        trustworthy per-episode watch data, so episode mode finds no
+        candidates at all (fail safe) rather than guessing per-episode
+        watches from show-level data.
+        """
+        getter = getattr(self.watch_provider, "get_episode_activity", None)
+        if getter is None:
+            logger.warning(
+                f"Library '{library.get('name')}' uses episode_mode but the "
+                "configured watch provider does not provide per-episode "
+                "activity - no episodes will be deleted. Episode mode "
+                "currently requires the direct-Plex watch provider."
+            )
+            return {}
+        return getter(
+            plex_library.key,
+            library_items=self._get_library_items(plex_library),
+            history_since=self._history_window_start(library),
+        )
+
     @staticmethod
     def _library_uses_watch_rules(library):
         """True when deletion decisions for this library depend on watch data
@@ -665,6 +705,17 @@ class MediaCleaner:
             )
             return []
 
+        if media_type == "show" and library.get("episode_mode"):
+            # Episode mode deletes individual episodes during scheduled
+            # runs; it never produces whole-show candidates, so the
+            # on-demand sweep must not treat its series as deletable.
+            logger.info(
+                f"Library '{library.get('name')}' uses episode_mode - no "
+                "whole-show candidates (episodes are handled by the "
+                "scheduled episode flow)"
+            )
+            return []
+
         plex_library = self.get_plex_library(library)
 
         if media_type == "movie":
@@ -744,6 +795,18 @@ class MediaCleaner:
         show_activity = self.get_show_activity(library, plex_library)
         logger.info(f"Got {len(show_activity)} items in tautulli activity")
         self.guard_empty_watch_activity(library, show_activity, plex_library.totalSize, plex_library=plex_library)
+
+        if library.get("episode_mode"):
+            return self.process_episodes(
+                library,
+                sonarr_instance,
+                plex_library,
+                all_show_data,
+                max_actions_per_run,
+                preview_next,
+                trakt_items=trakt_items,
+                mdblist_items=mdblist_items,
+            )
 
         return self.process_shows(
             library,
@@ -909,6 +972,428 @@ class MediaCleaner:
         # Update Seerr status after successful deletion
         self._update_seerr_status(library, sonarr_show, "tv")
         return True
+
+    def process_episodes(
+            self,
+            library,
+            sonarr_instance,
+            plex_library,
+            all_show_data,
+            max_actions_per_run,
+            preview_next=0,
+            trakt_items=None,
+            mdblist_items=None,
+    ):
+        """
+        Process a Sonarr library in episode mode.
+
+        Instead of deleting whole series, delete individual episode
+        files whose episodes were ALL watched at least
+        last_watched_threshold days ago. The series stays in Sonarr and
+        stays monitored; each deleted episode is unmonitored so Sonarr
+        does not re-grab it. Unwatched episodes, and episodes that
+        cannot be matched confidently in Plex, are never touched.
+
+        Leaving Soon does not apply here: it tags whole shows for
+        deletion, which episode mode never performs, so episode mode
+        bypasses it (see Deleterr.process_sonarr).
+
+        Returns:
+            tuple: (saved_space, deleted_items, preview_candidates) -
+            one deleted/preview entry per deleted episode FILE.
+        """
+        if trakt_items is None:
+            trakt_items = {}
+        if mdblist_items is None:
+            mdblist_items = {}
+
+        episode_activity = self.get_episode_activity(library, plex_library)
+        candidates = self._get_episode_candidates(
+            library,
+            sonarr_instance,
+            plex_library,
+            all_show_data,
+            episode_activity,
+            trakt_items,
+            mdblist_items,
+        )
+        logger.info(
+            f"Found {len(candidates)} episode files eligible for deletion "
+            f"in library '{library.get('name')}'"
+        )
+
+        saved_space = 0
+        actions_performed = 0
+        deleted_items = []
+        preview_candidates = []
+
+        try:
+            for candidate in candidates:
+                if max_actions_per_run and actions_performed >= max_actions_per_run:
+                    # Continue collecting preview candidates after hitting the limit
+                    if preview_next > 0 and len(preview_candidates) < preview_next:
+                        preview_candidates.append(candidate["deleted_item"])
+                        continue
+                    break
+
+                freed = self.process_episode_file(
+                    library,
+                    sonarr_instance,
+                    candidate,
+                    actions_performed,
+                    max_actions_per_run,
+                )
+                if freed is None:
+                    # Deletion failed: not counted, episodes stay
+                    # monitored, the file is retried on the next run.
+                    continue
+                saved_space += freed
+                deleted_items.append(candidate["deleted_item"])
+                actions_performed += 1
+
+                if self.config.settings.get("action_delay"):
+                    # sleep in seconds
+                    time.sleep(self.config.settings.get("action_delay"))
+
+        except Exception as error:
+            if not deleted_items:
+                raise
+            raise PartialDeletionError(error, saved_space, deleted_items) from error
+
+        return saved_space, deleted_items, preview_candidates
+
+    def _get_episode_candidates(
+            self,
+            library,
+            sonarr_instance,
+            plex_library,
+            all_show_data,
+            episode_activity,
+            trakt_items,
+            mdblist_items,
+    ):
+        """Build the ordered episode-file deletion candidates for a library.
+
+        A candidate is one Sonarr episode FILE. It qualifies only when
+        every episode stored in that file was matched in Plex (by season
+        + episode number within the matched show) and watched at least
+        last_watched_threshold days ago. Candidates are ordered
+        oldest-watched first, like the show flow's candidates.
+        """
+        last_watched_threshold = library.get("last_watched_threshold")
+
+        plex_guid_item_pair = [
+            (
+                [plex_media_item.guid] + [g.id for g in plex_media_item.guids],
+                plex_media_item,
+            )
+            for plex_media_item in plex_library.all()
+        ]
+        plex_index = PlexLibraryIndex(plex_guid_item_pair)
+
+        candidates = []
+        for sonarr_show in all_show_data:
+            plex_show = self.get_plex_item(
+                plex_guid_item_pair,
+                title=sonarr_show["title"],
+                year=sonarr_show["year"],
+                alternate_titles=[
+                    t["title"] for t in sonarr_show.get("alternateTitles", [])
+                ],
+                imdb_id=sonarr_show.get("imdbId"),
+                tvdb_id=sonarr_show.get("tvdbId"),
+                tmdb_id=sonarr_show.get("tmdbId"),
+                index=plex_index,
+                original_title=sonarr_show.get("originalTitle"),
+                path=sonarr_show.get("path"),
+            )
+            if plex_show is None:
+                logger.debug(
+                    f"{sonarr_show['title']} not found in Plex, skipping its episodes"
+                )
+                continue
+
+            # Show-level exclusions protect the whole series, episodes included
+            if not self.check_exclusions(
+                library,
+                sonarr_show,
+                plex_show,
+                sonarr_instance=sonarr_instance,
+                plex_library_key=plex_library.key,
+            ):
+                logger.debug(
+                    f"{sonarr_show['title']} is excluded, skipping its episodes"
+                )
+                continue
+            if not self.check_trakt_movies(sonarr_show, trakt_items):
+                continue
+            if not self.check_mdblist_items(sonarr_show, mdblist_items):
+                continue
+
+            plex_episodes = self._plex_episodes_by_number(plex_show)
+            if not plex_episodes:
+                continue
+
+            sonarr_episodes = sonarr_instance.get_episode(
+                sonarr_show["id"], series=True
+            )
+
+            # Group episodes by the file they are stored in: a file may
+            # only be deleted when EVERY episode it contains is eligible.
+            files = {}
+            for sonarr_episode in sonarr_episodes:
+                episode_file_id = sonarr_episode.get("episodeFileId") or 0
+                if not episode_file_id:
+                    continue
+                files.setdefault(episode_file_id, []).append(sonarr_episode)
+
+            for episode_file_id, file_episodes in files.items():
+                watched_times = []
+                plex_file_episodes = []
+                for sonarr_episode in file_episodes:
+                    key = (
+                        _as_int_or_none(sonarr_episode.get("seasonNumber")),
+                        _as_int_or_none(sonarr_episode.get("episodeNumber")),
+                    )
+                    plex_episode = plex_episodes.get(key)
+                    last_watched = self._episode_last_watched(
+                        episode_activity, plex_episode
+                    )
+                    if last_watched is None:
+                        break
+                    if last_watched_threshold is not None and (
+                        datetime.now() - last_watched
+                    ).days < last_watched_threshold:
+                        break
+                    watched_times.append(last_watched)
+                    plex_file_episodes.append(plex_episode)
+                else:
+                    # Every episode in the file is matched and eligible
+                    file_size = 0
+                    for sonarr_episode in file_episodes:
+                        episode_file = sonarr_episode.get("episodeFile") or {}
+                        if episode_file.get("size"):
+                            file_size = episode_file["size"]
+                            break
+                    label = ", ".join(
+                        f"S{_as_int_or_none(ep.get('seasonNumber')):02d}"
+                        f"E{_as_int_or_none(ep.get('episodeNumber')):02d}"
+                        for ep in file_episodes
+                    )
+                    deleted_item = dict(sonarr_show)
+                    deleted_item["title"] = f"{sonarr_show['title']} ({label})"
+                    statistics = dict(sonarr_show.get("statistics", {}))
+                    statistics["sizeOnDisk"] = file_size
+                    deleted_item["statistics"] = statistics
+                    candidates.append(
+                        {
+                            "sonarr_show": sonarr_show,
+                            "episode_file_id": episode_file_id,
+                            "episodes": file_episodes,
+                            "plex_episodes": plex_file_episodes,
+                            "size": file_size,
+                            "label": label,
+                            "oldest_watched": min(watched_times),
+                            "deleted_item": deleted_item,
+                        }
+                    )
+
+        candidates.sort(key=lambda candidate: candidate["oldest_watched"])
+        return candidates
+
+    @staticmethod
+    def _plex_episodes_by_number(plex_show):
+        """Map (season, episode) -> Plex episode for one show.
+
+        A (season, episode) pair claimed by more than one Plex episode
+        is ambiguous and maps to None: episodes are only ever deleted
+        on a confident match (fail safe).
+        """
+        episodes_fn = getattr(plex_show, "episodes", None)
+        if not callable(episodes_fn):
+            return {}
+        try:
+            plex_episodes = episodes_fn() or []
+        except Exception as err:
+            logger.warning(
+                f"Could not list episodes for "
+                f"'{getattr(plex_show, 'title', 'unknown')}': {err}"
+            )
+            return {}
+        by_number = {}
+        for plex_episode in plex_episodes:
+            season = _as_int_or_none(getattr(plex_episode, "seasonNumber", None))
+            number = _as_int_or_none(getattr(plex_episode, "episodeNumber", None))
+            if number is None:
+                number = _as_int_or_none(getattr(plex_episode, "index", None))
+            if season is None or number is None:
+                continue
+            key = (season, number)
+            by_number[key] = None if key in by_number else plex_episode
+        return by_number
+
+    @staticmethod
+    def _episode_last_watched(episode_activity, plex_episode):
+        """Newest recorded watch for one Plex episode, or None.
+
+        None covers both "episode not matched in Plex" (plex_episode is
+        None, including ambiguous matches) and "episode never watched"
+        (no activity entry) - both make the episode ineligible.
+        """
+        if plex_episode is None:
+            return None
+        matches = []
+        guid = getattr(plex_episode, "guid", None)
+        if guid and (entry := episode_activity.get(guid)):
+            matches.append(entry)
+        rating_key = getattr(plex_episode, "ratingKey", None)
+        if rating_key and (entry := episode_activity.get(str(rating_key))):
+            matches.append(entry)
+        if not matches:
+            return None
+        return max(entry["last_watched"] for entry in matches)
+
+    def process_episode_file(
+            self,
+            library,
+            sonarr_instance,
+            candidate,
+            actions_performed,
+            max_actions_per_run,
+    ):
+        """Delete (or simulate deleting) one candidate episode file.
+
+        Returns the freed file size, or None when the deletion failed -
+        a failed file is not counted as deleted and its episodes stay
+        monitored, so it is retried on the next run.
+        """
+        sonarr_show = candidate["sonarr_show"]
+        file_size = candidate["size"]
+        is_dry_run = self.config.settings.get("dry_run", True)
+
+        logger.log_deletion(
+            title=sonarr_show["title"],
+            size_bytes=file_size,
+            media_type="episode",
+            is_dry_run=is_dry_run,
+            action_num=actions_performed,
+            max_actions=max_actions_per_run,
+            extra_info=candidate["label"],
+        )
+
+        if is_dry_run:
+            for sonarr_episode, plex_episode in zip(
+                candidate["episodes"], candidate["plex_episodes"]
+            ):
+                self._record_episode_deletion(
+                    library,
+                    sonarr_show,
+                    sonarr_episode,
+                    plex_episode,
+                    candidate["episode_file_id"],
+                    file_size,
+                    dry_run=True,
+                )
+            return file_size
+
+        if not self.delete_episode_file_if_allowed(
+            library, sonarr_instance, candidate
+        ):
+            return None
+        return file_size
+
+    def delete_episode_file_if_allowed(
+            self,
+            library,
+            sonarr_instance,
+            candidate,
+    ):
+        """Delete one episode file and unmonitor its episodes.
+
+        Order matters: the file is deleted first; only on success are
+        its episodes unmonitored (so Sonarr does not re-grab them) and
+        the deletions recorded in the manifest. On failure nothing is
+        unmonitored or recorded. The series itself is never removed or
+        unmonitored.
+        """
+        sonarr_show = candidate["sonarr_show"]
+        episode_file_id = candidate["episode_file_id"]
+
+        try:
+            sonarr_instance.del_episode_file(episode_file_id)
+        except PyarrResourceNotFound:
+            # Already gone (e.g. removed manually) - the goal state is
+            # reached, same treatment as in delete_series.
+            logger.debug(
+                f"Episode file already deleted for '{sonarr_show['title']}' "
+                f"(file ID: {episode_file_id})"
+            )
+        except Exception as e:
+            logger.error(
+                f"Cannot delete episode file for '{sonarr_show['title']}' "
+                f"({candidate['label']}): {e}. Its episodes stay monitored "
+                "and the file will be retried on the next run."
+            )
+            return False
+
+        episode_ids = [episode["id"] for episode in candidate["episodes"]]
+        try:
+            sonarr_instance.upd_episode_monitor(episode_ids, False)
+        except Exception as e:
+            logger.warning(
+                f"Deleted episode file for '{sonarr_show['title']}' "
+                f"({candidate['label']}) but could not unmonitor its "
+                f"episodes: {e}. Sonarr may re-grab them."
+            )
+
+        for sonarr_episode, plex_episode in zip(
+            candidate["episodes"], candidate["plex_episodes"]
+        ):
+            self._record_episode_deletion(
+                library,
+                sonarr_show,
+                sonarr_episode,
+                plex_episode,
+                episode_file_id,
+                candidate["size"],
+                dry_run=False,
+            )
+        return True
+
+    def _record_episode_deletion(
+            self,
+            library,
+            sonarr_show,
+            sonarr_episode,
+            plex_episode,
+            episode_file_id,
+            size_bytes,
+            dry_run,
+    ):
+        """Append one episode deletion to the manifest (see app.manifest)."""
+        manifest = getattr(self, "deletion_manifest", None)
+        if manifest is None:
+            manifest = self.deletion_manifest = DeletionManifest()
+        manifest.record(
+            library_name=library.get("name"),
+            media_type="episode",
+            title=sonarr_show.get("title", "Unknown"),
+            year=sonarr_show.get("year"),
+            arr_id=sonarr_episode.get("id"),
+            instance_name=library.get("sonarr"),
+            plex_rating_key=getattr(plex_episode, "ratingKey", None),
+            plex_guid=getattr(plex_episode, "guid", None),
+            size_bytes=size_bytes,
+            dry_run=dry_run,
+            tvdb_id=sonarr_show.get("tvdbId"),
+            imdb_id=sonarr_show.get("imdbId"),
+            series_title=sonarr_show.get("title"),
+            series_id=sonarr_show.get("id"),
+            season_number=sonarr_episode.get("seasonNumber"),
+            episode_number=sonarr_episode.get("episodeNumber"),
+            episode_title=sonarr_episode.get("title"),
+            episode_file_id=episode_file_id,
+        )
 
     def process_library_movies(self, library, radarr_instance):
         """

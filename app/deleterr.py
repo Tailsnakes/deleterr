@@ -1027,6 +1027,19 @@ class Deleterr:
                 try:
                     leaving_soon_config = library.get("leaving_soon")
 
+                    if leaving_soon_config and library.get("episode_mode"):
+                        # Leaving Soon tags whole shows for later deletion;
+                        # episode mode never deletes whole shows, so the
+                        # death-row pattern cannot apply to it. Bypass it
+                        # cleanly and let the normal episode flow run.
+                        logger.warning(
+                            f"Library '{library_name}': leaving_soon is "
+                            "ignored in episode_mode (Leaving Soon tags whole "
+                            "shows; episode mode deletes watched episodes "
+                            "directly)."
+                        )
+                        leaving_soon_config = None
+
                     if leaving_soon_config:
                         # Death row pattern: delete previously tagged items, tag new preview
                         space, deleted, preview, saved, prior_death_row, foreign = self._process_death_row(
